@@ -80,8 +80,8 @@ the pure-JVM plugin core is unit-tested locally and the full Kotlin/Compose sour
 compile-checked here. On x86_64, `.github/workflows/run_tests.yml` gates the JVM suites
 (`:app:pluginCoreTest` and `verifyUnitTests`, with the `scripts/check-unit-tests.py` checks)
 and `.github/workflows/debug_build.yml` builds both APK variants with SHA-256 manifests,
-runs lint and an emulator smoke job. Both variants are uploaded as short-lived `zen-<variant>`
-artifacts on every branch push. See
+runs lint and an emulator smoke job. The `apt-android-7` APKs are uploaded as short-lived
+`zen-<abi>` artifacts on every branch push. See
 [`docs/plugins/TESTING.md`](docs/plugins/TESTING.md). For a short map of every workflow and
 build script — including the rolling `Canary release` — see
 [`docs/CI_WORKFLOWS.md`](docs/CI_WORKFLOWS.md).

@@ -2,8 +2,9 @@ name: Build
 
 # Build verification and downloadable debug APKs for every branch. This absorbs
 # the former Dev build workflow: scripts/build-apks.sh builds, validates and
-# checksums the five APKs for each bootstrap variant. Each variant is uploaded
-# as one short-lived artifact named `zen-<variant>`.
+# checksums the five APKs for each bootstrap variant. The apt-android-7 APKs are
+# uploaded as five short-lived artifacts named `zen-<abi>`; apt-android-5 is
+# still built (canary needs both variants) but has no CI artifact.
 #
 # Lint and the emulator smoke test stay here because Canary release gates on a
 # green `Build` workflow. Nothing in this workflow publishes a release, moves a
@@ -74,20 +75,47 @@ jobs:
             fi
           done
 
-      - name: Upload apt-android-7 APKs
+      - name: Upload universal APK
         uses: actions/upload-artifact@v7
         with:
-          name: zen-apt-android-7
-          path: dist/apt-android-7
+          name: zen-universal
+          path: dist/apt-android-7/*_universal.apk
           if-no-files-found: error
           retention-days: 1
           overwrite: true
 
-      - name: Upload apt-android-5 APKs
+      - name: Upload arm64-v8a APK
         uses: actions/upload-artifact@v7
         with:
-          name: zen-apt-android-5
-          path: dist/apt-android-5
+          name: zen-arm64-v8a
+          path: dist/apt-android-7/*_arm64-v8a.apk
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+      - name: Upload armeabi-v7a APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: zen-armeabi-v7a
+          path: dist/apt-android-7/*_armeabi-v7a.apk
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+      - name: Upload x86_64 APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: zen-x86_64
+          path: dist/apt-android-7/*_x86_64.apk
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+      - name: Upload x86 APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: zen-x86
+          path: dist/apt-android-7/*_x86.apk
           if-no-files-found: error
           retention-days: 1
           overwrite: true
@@ -141,10 +169,10 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
-      - name: Download apt-android-7 debug APKs
+      - name: Download x86_64 debug APK
         uses: actions/download-artifact@v8
         with:
-          name: zen-apt-android-7
+          name: zen-x86_64
           path: apk
 
       - name: Verify x86_64 APK is present

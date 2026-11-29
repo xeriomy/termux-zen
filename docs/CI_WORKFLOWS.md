@@ -6,7 +6,7 @@ in the GitHub Actions badge/UI and used by the canary gate; do not rename them.
 | Workflow file | Workflow name | Trigger | Purpose / outputs |
 | --- | --- | --- | --- |
 | `.github/workflows/run_tests.yml` | `Unit tests` | push to `master`, `android-10`, `plugins-system`; PR to `master`/`android-10`; dispatch | All JVM gates: Gradle wrapper validation, `:app:pluginCoreTest` (min 95), app suite (min 104, includes `PluginCatalogExtensionTest`), terminal emulator suite (min 146), release-variant suites. Uploads `unit-test-reports` (3 days). |
-| `.github/workflows/debug_build.yml` | `Build` | **every** branch push; PR to `master`/`android-10`; dispatch | APKs for both bootstrap variants via `scripts/build-apks.sh`, one artifact per variant; `lintDebug`; API 34 x86_64 emulator smoke. Uploads `zen-apt-android-7`, `zen-apt-android-5` (1 day), `lint-report` and `emulator-smoke-evidence` (3 days). |
+| `.github/workflows/debug_build.yml` | `Build` | **every** branch push; PR to `master`/`android-10`; dispatch | APKs for both bootstrap variants via `scripts/build-apks.sh`; `lintDebug`; API 34 x86_64 emulator smoke. Uploads the five `apt-android-7` APKs as `zen-<abi>` (1 day), plus `lint-report` and `emulator-smoke-evidence` (3 days). |
 | `.github/workflows/canary.yml` | `Canary release` | `workflow_run` of `Build` + `Unit tests` on `master`, nightly 03:17 UTC, dispatch | Trust gate first, then build and refresh the single rolling `canary` pre-release via `scripts/canary-publish.sh`. See [CANARY.md](CANARY.md). |
 
 Earlier duplicate workflows `Validate Gradle Wrapper` and
@@ -29,13 +29,13 @@ upstream `termux/termux-app`. Canary is the published build channel.
 
 ## Build artifacts
 
-Each `Build` run uploads two APK artifacts: `zen-apt-android-7` and
-`zen-apt-android-5`. Each contains the five ABI APKs, the SHA-256 manifest and
-the build metadata for that variant. Artifacts are scoped to their workflow run,
-and `overwrite: true` lets a re-run replace the previous attempt's copies.
-APK artifacts use `retention-days: 1`; `lint-report`,
-`emulator-smoke-evidence` and `unit-test-reports` use 3 days. APK uploads use
-`if-no-files-found: error`; report uploads use `warn`.
+Each `Build` run uploads five APK artifacts from the `apt-android-7` variant:
+`zen-universal`, `zen-arm64-v8a`, `zen-armeabi-v7a`, `zen-x86_64` and `zen-x86`.
+The `apt-android-5` variant is still built for canary but has no CI artifact.
+Artifacts are scoped to their workflow run, and `overwrite: true` lets a re-run
+replace the previous attempt's copies. APK artifacts use `retention-days: 1`;
+`lint-report`, `emulator-smoke-evidence` and `unit-test-reports` use 3 days.
+APK uploads use `if-no-files-found: error`; report uploads use `warn`.
 
 ## Version policy
 
