@@ -163,9 +163,9 @@ closed for that generation.
 - **Detail**: one merged header card containing the name, enable switch (confirmation when a
   cascade or exclusive swap would occur), status/type chips, Details (version/author/source/id)
   and the description. Below it: contribution previews (palette, key rows, presets, settings
-  values), dependencies with live state, Edit (in place for any source, confirmed for
-  bundled/repository; contributions and setting values only) and Uninstall (confirmed).
-  Duplicate & edit and Export are not shown.
+  values) and dependencies with live state; the top bar holds Edit (in place for any source,
+  confirmed for bundled/repository; contributions and setting values only) and Uninstall
+  (confirmed). Duplicate & edit and Export are not shown.
 - **Editor**: metadata form and settings-schema designer (toggle/number/text/choice/color)
   plus raw-JSON mode are available only when authoring a **new** plugin. A draft loaded from
   an installed artifact is schema-locked: metadata and the settings list are not shown at all,
@@ -174,8 +174,9 @@ closed for that generation.
   remain usable (18-color theme editor with HSV picker, extra-keys row/cell builder
   with click-to-edit keys, a separate delete button and a **More** chip toggle that reveals
   KEYBOARD, F1–F12 and other named keys, a macro send-on-press switch, preset fields, terminal-settings
-  key/value editor with editable values and `${settings.id}` tokens). Next to those editors,
-  the installed plugin's **generated settings form** (with Reset to defaults) edits setting
+  key/value editor with editable values and `${settings.id}` tokens). **Save** is a top-bar action.
+  Next to those editors,
+  the installed plugin's **generated settings form** (with a Reset to defaults button) edits setting
   **values**, writing through `HubController.setSetting`/`resetSettings` immediately; the
   draft's `pluginId` identifies the installed record. New-plugin authoring has no values form
   because no installed record exists yet. Saving round-trips through the strict parser, so the

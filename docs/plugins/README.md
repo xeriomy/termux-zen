@@ -32,12 +32,13 @@ manual checklist remains pending.
    type, edit colors/keys/presets/terminal settings, declare user settings, save.
 4. Tap a plugin for its detail screen: one card with the enable switch beside the title,
    status/type chips, Details (version/author/source/id) and the description, followed by
-   contribution previews, dependencies, Edit and Uninstall. Uninstalling a theme restores
-   the built-in palette.
-5. Tap **Edit** to customize the installed plugin's contribution values **and setting values**
-   in the editor (confirmed for bundled/repository plugins); changes to settings persist
-   immediately, and **Reset to defaults** clears overrides. Author-defined identity and the
-   settings schema stay locked.
+   contribution previews and dependencies; the top bar holds Edit and Uninstall.
+   Uninstalling a theme restores the built-in palette.
+5. Tap the top-bar **Edit** to customize the installed plugin's contribution values **and
+   setting values** in the editor (confirmed for bundled/repository plugins); changes to
+   settings persist immediately, the **Reset to defaults** button clears overrides, and the
+   top-bar **Save** action commits the draft. Author-defined identity and the settings schema
+   stay locked.
 6. User configuration wins: `~/.termux/colors.properties` disables plugin themes, an
    explicit `extra-keys` overrides plugin keys, and any `termux.properties` key you set
    overrides the plugin's terminal settings.

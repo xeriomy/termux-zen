@@ -17,9 +17,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material3.Button
@@ -32,7 +34,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -56,9 +57,16 @@ import com.termux.app.plugins.PluginRuntime
 import com.termux.app.plugins.TerminalSettingsSchema
 import com.termux.app.plugins.ZenApi
 
+/** Confirmation requests raised from the detail top bar and handled by [DetailScreen]. */
+class DetailActionRequests {
+    var confirmEdit by mutableStateOf(false)
+    var confirmUninstall by mutableStateOf(false)
+}
+
 @Composable
 fun PluginHubApp(controller: HubController) {
     val snackbarHostState = remember { SnackbarHostState() }
+    val detailActions = remember { DetailActionRequests() }
     val importLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
     ) { uri -> uri?.let { controller.importFromUri(it) } }
@@ -69,6 +77,11 @@ fun PluginHubApp(controller: HubController) {
         }
     }
     val screen = controller.screen
+    LaunchedEffect(screen) {
+        // A confirmation opened from the top bar must not survive leaving the detail screen.
+        detailActions.confirmEdit = false
+        detailActions.confirmUninstall = false
+    }
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
@@ -90,10 +103,39 @@ fun PluginHubApp(controller: HubController) {
                         }
                     }
                 })
-                is Screen.Detail -> ZenTopBar(ZenStrings.DETAILS_TITLE, onBack = { controller.goBack() })
+                is Screen.Detail -> {
+                    val item = controller.findInstalled(screen.id)
+                    ZenTopBar(ZenStrings.DETAILS_TITLE, onBack = { controller.goBack() }, actions = {
+                        if (item?.manifest != null) {
+                            // Any installed plugin can be customized in place; duplication and export
+                            // are intentionally not offered from the detail screen.
+                            IconButton(onClick = {
+                                if (item.record.source in ZenApi.EDITABLE_SOURCES) controller.startEdit(item)
+                                else detailActions.confirmEdit = true
+                            }) {
+                                Icon(Icons.Filled.Edit, contentDescription = ZenStrings.EDIT_PLUGIN)
+                            }
+                            IconButton(onClick = { detailActions.confirmUninstall = true }) {
+                                Icon(
+                                    Icons.Filled.Delete,
+                                    contentDescription = ZenStrings.UNINSTALL_PLUGIN,
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    })
+                }
                 is Screen.Editor -> ZenTopBar(
                     if (screen.originalId == null) ZenStrings.EDITOR_TITLE_NEW else ZenStrings.EDITOR_TITLE_EDIT,
-                    onBack = { controller.goBack() }
+                    onBack = { controller.goBack() },
+                    actions = {
+                        IconButton(
+                            onClick = { controller.saveDraft(screen.draft) },
+                            enabled = !controller.busy
+                        ) {
+                            Icon(Icons.Filled.Save, contentDescription = ZenStrings.SAVE)
+                        }
+                    }
                 )
             }
         },
@@ -109,7 +151,7 @@ fun PluginHubApp(controller: HubController) {
             when (screen) {
                 is Screen.Installed -> InstalledScreen(controller)
                 is Screen.Browse -> BrowseScreen(controller)
-                is Screen.Detail -> DetailScreen(controller, screen.id)
+                is Screen.Detail -> DetailScreen(controller, screen.id, detailActions)
                 is Screen.Editor -> EditorScreen(controller, screen.draft)
             }
             if (controller.busy) {
@@ -351,16 +393,14 @@ fun BrowseCard(
 // ---------------------------------------------------------------- detail
 
 @Composable
-fun DetailScreen(controller: HubController, id: String) {
+fun DetailScreen(controller: HubController, id: String, actions: DetailActionRequests) {
     val item = controller.findInstalled(id)
     if (item == null) {
         EmptyState(ZenStrings.EMPTY_INSTALLED_TITLE, "")
         return
     }
     val manifest = item.manifest
-    var confirmUninstall by remember { mutableStateOf(false) }
     var confirmToggle by remember { mutableStateOf<Boolean?>(null) }
-    var confirmEdit by remember { mutableStateOf(false) }
 
     val dependants = controller.installed.filter { other ->
         other.record.id != id && other.manifest?.dependencies?.any { it.id == id } == true
@@ -445,48 +485,25 @@ fun DetailScreen(controller: HubController, id: String) {
                     }
                 }
             }
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    // Any installed plugin can be customized in place; duplication and export
-                    // are intentionally not offered from the detail screen.
-                    Button(onClick = {
-                        if (item.record.source in ZenApi.EDITABLE_SOURCES) controller.startEdit(item)
-                        else confirmEdit = true
-                    }, modifier = Modifier.weight(1f)) {
-                        Text(ZenStrings.EDIT_PLUGIN)
-                    }
-                    OutlinedButton(
-                        onClick = { confirmUninstall = true },
-                        modifier = Modifier.weight(1f),
-                        colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(
-                            contentColor = MaterialTheme.colorScheme.error
-                        )
-                    ) {
-                        Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.height(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(ZenStrings.UNINSTALL_PLUGIN)
-                    }
-                }
-            }
         }
     }
-    if (confirmEdit) {
+    if (actions.confirmEdit) {
         ConfirmDialog(
             title = ZenStrings.CONFIRM_EDIT_TITLE,
             body = ZenStrings.CONFIRM_EDIT_BODY,
             confirmLabel = ZenStrings.EDIT_PLUGIN,
-            onConfirm = { confirmEdit = false; controller.startEdit(item) },
-            onDismiss = { confirmEdit = false }
+            onConfirm = { actions.confirmEdit = false; controller.startEdit(item) },
+            onDismiss = { actions.confirmEdit = false }
         )
     }
-    if (confirmUninstall) {
+    if (actions.confirmUninstall) {
         ConfirmDialog(
             title = ZenStrings.CONFIRM_UNINSTALL_TITLE,
             body = ZenStrings.CONFIRM_UNINSTALL_BODY +
                 if (dependants.isNotEmpty()) "\n\n" + ZenStrings.CONFIRM_DISABLE_DEPENDANTS else "",
             confirmLabel = ZenStrings.UNINSTALL_PLUGIN,
-            onConfirm = { controller.uninstall(id) },
-            onDismiss = { confirmUninstall = false }
+            onConfirm = { actions.confirmUninstall = false; controller.uninstall(id) },
+            onDismiss = { actions.confirmUninstall = false }
         )
     }
     confirmToggle?.let { target ->
