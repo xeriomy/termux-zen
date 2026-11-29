@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -109,18 +110,14 @@ fun EditorScreen(controller: HubController, draft: EditorDraft) {
                 )
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            Button(onClick = { controller.saveDraft(draft) }, modifier = Modifier.weight(1f)) {
-                Text(ZenStrings.SAVE)
-            }
-            // JSON mode could bypass the locked metadata/settings schema, so it is only
-            // offered when authoring a brand-new plugin.
-            if (!draft.schemaLocked) {
-                OutlinedButton(onClick = {
-                    if (draft.jsonMode) draft.exitJsonMode() else draft.enterJsonMode()
-                }, modifier = Modifier.weight(1f)) {
-                    Text(if (draft.jsonMode) ZenStrings.EDITOR_BASIC_MODE else ZenStrings.EDITOR_ADVANCED_JSON, maxLines = 1)
-                }
+        // Save lives in the top bar. JSON mode could bypass the locked metadata/settings
+        // schema, so it is only offered when authoring a brand-new plugin.
+        if (!draft.schemaLocked) {
+            OutlinedButton(
+                onClick = { if (draft.jsonMode) draft.exitJsonMode() else draft.enterJsonMode() },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (draft.jsonMode) ZenStrings.EDITOR_BASIC_MODE else ZenStrings.EDITOR_ADVANCED_JSON, maxLines = 1)
             }
         }
         Spacer(Modifier.height(24.dp))
@@ -549,7 +546,11 @@ private fun SettingsValuesSection(controller: HubController, draft: EditorDraft)
                 onChange = { key, value -> controller.setSetting(pluginId, key, value) }
             )
             Spacer(Modifier.height(8.dp))
-            TextButton(onClick = { controller.resetSettings(pluginId) }) { Text(ZenStrings.RESET_SETTINGS) }
+            OutlinedButton(onClick = { controller.resetSettings(pluginId) }) {
+                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(ZenStrings.RESET_SETTINGS)
+            }
             Text(ZenStrings.USER_CONFIG_WINS,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
