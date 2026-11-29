@@ -396,14 +396,13 @@ push to `master`/`android-10`/`plugins-system`, PRs to `master`/`android-10`, an
   `unit-test-reports` (all four suites' XML and HTML reports).
 
 **`.github/workflows/debug_build.yml`** (`name: Build`) — application build gates. Triggers:
-push to `master`/`plugins-system`/`github-releases/**`, PRs to `master`/`android-10`, and
-`workflow_dispatch`.
+every branch push, PRs to `master`/`android-10`, and `workflow_dispatch`.
 
 - `apk`: both bootstrap variants are built by `scripts/build-apks.sh` (version-name and
   Semver 2.0.0 validation, `assembleDebug`, assertion of all five APK files, and a
   reproducible `*_sha256sums` manifest). Each variant is staged into `dist/<variant>`
-  with its APKs, manifest and `output-metadata.json`. Artifacts:
-  `termux-debug-apk-apt-android-7` and `termux-debug-apk-apt-android-5`.
+  with its APKs, manifest and `output-metadata.json`. Each of the ten APKs is uploaded
+  as its own artifact named `apk-<branch>-<short-sha>-<run-id>-<attempt>-<variant>-<abi>`.
 - `lint`: `:app:lintDebug` in its own job, so a lint failure cannot suppress emulator
   evidence. Artifact: `lint-report`.
 - `emulator-smoke` (API 34 x86_64, KVM enabled via `sudo chmod 0666 /dev/kvm`): fresh
@@ -412,13 +411,12 @@ push to `master`/`plugins-system`/`github-releases/**`, PRs to `master`/`android
   Dev Terminal via the confirmation dialog → registry check → detail screen shows the merged
   header/Details/description card and contribution previews → Edit shows the generated
   **ALL-CAPS key labels** setting and **Reset to defaults** → force-stop/relaunch persistence.
-  It downloads only `termux-debug-apk-apt-android-7`. Evidence artifact:
+  It downloads only the uniquely named `apt-android-7` `x86_64` artifact. Evidence artifact:
   `emulator-smoke-evidence` (screenshots, UI dumps, registry, logcat).
 
 Both workflows use `concurrency` with `cancel-in-progress`, so a superseded push stops its
-earlier run. Artifacts are retained for 3 days; the `Dev build` workflow keeps its
-per-APK artifacts for 1 day. See [`docs/CI_WORKFLOWS.md`](../CI_WORKFLOWS.md) for the full
-workflow/script map.
+earlier run. APK artifacts are retained for 1 day and reports for 3 days. See
+[`docs/CI_WORKFLOWS.md`](../CI_WORKFLOWS.md) for the full workflow/script map.
 
 ### 6.1 v2 executed runs
 

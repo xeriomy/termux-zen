@@ -29,10 +29,13 @@ commit.
 | `actions/checkout` | `@v6` | `v6.1.0` | `@v7` | `v7.0.1` (`3d3c42e`) | Node 24, ESM. Refuses fork-PR checkout in `workflow_run` / `pull_request_target` unless `allow-unsafe-pr-checkout: true`; we do **not** opt in. |
 | `actions/setup-java` | `@v5` | `v5.x` | `@v6` | `v6.3.0` (`d1374f8`) | ESM; Java problem matchers now opt-in (`problem-matcher`). Keeping `temurin` / `17`. |
 | `actions/upload-artifact` | `@v6` | `v6.x` | `@v7` | `v7.0.2` (`cf430e0`) | Inputs unchanged (`name`, `path`, `if-no-files-found`, `retention-days`). |
-| `gradle/actions/setup-gradle`, `gradle/actions/wrapper-validation`, `gradle/actions/dependency-submission` | `@v6` | latest stable | `@v6` | unchanged | Floating v6 already includes the dependency-submission security fix (6.4.1). |
+| `gradle/actions/setup-gradle`, `gradle/actions/wrapper-validation` | `@v6` | latest stable | `@v6` | unchanged | Floating v6 already includes the recent fixes. |
 | `android-actions/setup-android` | `@v4` | latest stable | `@v4` | unchanged | |
 | `actions/download-artifact` | `@v8` | latest stable | `@v8` | unchanged | |
 | `reactivecircus/android-emulator-runner` | `@v2` | latest stable | `@v2` | unchanged | |
+
+The `Automatic Dependency Submission` workflow was removed in the later cleanup,
+so `gradle/actions/dependency-submission` is no longer used by any workflow.
 
 ### Canary trust gate and checkout v7
 

@@ -54,7 +54,7 @@ instead of creating a second release.
 | URL | Always the same | Changes with each version | Changes with each run |
 | Updated | After green CI on `master`, nightly, or manually | When a maintainer tags a release | On every push/PR |
 | Access | Public, no sign-in | Public, no sign-in | Requires a signed-in GitHub account |
-| Lifetime | Replaced in place | Kept forever | Expires after 3 days (`Dev build`: 1 day) |
+| Lifetime | Replaced in place | Kept forever | Expires after 3 days |
 | Purpose | Try the newest code | Install a known-good version | Debug one specific commit or PR |
 
 Stable releases and their tags are never created, moved or deleted by the canary workflow.

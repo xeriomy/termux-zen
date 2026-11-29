@@ -2,9 +2,9 @@
 # Build, validate and checksum the five debug APKs for one bootstrap variant.
 #
 # Shared by .github/workflows/debug_build.yml (CI) and
-# .github/workflows/attach_debug_apks_to_release.yml (release). Keeping the
-# version-name handling, APK validation and SHA-256 manifest in one place means
-# the two build paths cannot drift apart.
+# .github/workflows/canary.yml (rolling pre-release). Keeping the version-name
+# handling, APK validation and SHA-256 manifest in one place means the two
+# build paths cannot drift apart.
 #
 # Inputs (environment):
 #   PACKAGE_VARIANT   apt-android-7 | apt-android-5                (required)

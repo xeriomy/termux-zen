@@ -1,14 +1,19 @@
 name: Build
 
-# Build verification for the application: APK assembly (both bootstrap
-# variants), SHA-256 manifests, lint and the x86_64 emulator smoke test.
-# JVM unit tests are gated in run_tests.yml, so no gate is defined twice.
+# Build verification and downloadable debug APKs for every branch. This absorbs
+# the former Dev build workflow: scripts/build-apks.sh builds, validates and
+# checksums the five APKs for each bootstrap variant, and every APK is uploaded
+# as its OWN short-lived artifact so a single ABI can be downloaded without
+# unpacking a variant ZIP. Artifact names include the branch, commit, run id and
+# attempt, so branches cannot collide and re-runs stay distinct.
+#
+# Lint and the emulator smoke test stay here because Canary release gates on a
+# green `Build` workflow. Nothing in this workflow publishes a release, moves a
+# tag or mutates any other GitHub state.
 on:
   push:
     branches:
-      - master
-      - plugins-system
-      - 'github-releases/**'
+      - '**'
   pull_request:
     branches:
       - master
@@ -28,9 +33,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     outputs:
-      # Emulator evidence is useful even when a later check (lint) fails, so
-      # the gate for the smoke job is assembly, not the whole workflow.
+      # Emulator evidence is useful even when a later check fails, so the gate
+      # for the smoke job is assembly, not the whole workflow.
       apk_built: ${{ steps.build.outputs.apk_built }}
+      x86_64_artifact: ${{ steps.names.outputs.x86_64_artifact }}
 
     steps:
       - name: Check out repository
@@ -52,6 +58,20 @@ jobs:
       - name: Set up Gradle (caching)
         uses: gradle/actions/setup-gradle@v6
 
+      - name: Compute unique artifact name prefix
+        id: names
+        shell: bash
+        run: |
+          set -euo pipefail
+          # GitHub artifact names forbid \ : * ? " < > | and control chars.
+          # A branch may contain '/', so normalise it before using it in a name.
+          safe_ref=${GITHUB_REF_NAME//[^A-Za-z0-9._-]/-}
+          safe_ref=${safe_ref:0:40}
+          prefix="apk-${safe_ref}-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${{ github.run_attempt }}"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          echo "x86_64_artifact=$prefix-apt-android-7-x86_64" >> "$GITHUB_OUTPUT"
+          echo "Artifact prefix: $prefix"
+
       - name: Build, validate and checksum debug APKs
         id: build
         shell: bash
@@ -71,21 +91,85 @@ jobs:
             fi
           done
 
-      - name: Upload apt-android-7 APKs
+      - name: Upload apt-android-7 universal APK
         uses: actions/upload-artifact@v7
         with:
-          name: termux-debug-apk-apt-android-7
-          path: dist/apt-android-7
+          name: ${{ steps.names.outputs.prefix }}-apt-android-7-universal
+          path: dist/apt-android-7/*_universal.apk
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 1
 
-      - name: Upload apt-android-5 APKs
+      - name: Upload apt-android-7 arm64-v8a APK
         uses: actions/upload-artifact@v7
         with:
-          name: termux-debug-apk-apt-android-5
-          path: dist/apt-android-5
+          name: ${{ steps.names.outputs.prefix }}-apt-android-7-arm64-v8a
+          path: dist/apt-android-7/*_arm64-v8a.apk
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 1
+
+      - name: Upload apt-android-7 armeabi-v7a APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.names.outputs.prefix }}-apt-android-7-armeabi-v7a
+          path: dist/apt-android-7/*_armeabi-v7a.apk
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload apt-android-7 x86_64 APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.names.outputs.prefix }}-apt-android-7-x86_64
+          path: dist/apt-android-7/*_x86_64.apk
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload apt-android-7 x86 APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.names.outputs.prefix }}-apt-android-7-x86
+          path: dist/apt-android-7/*_x86.apk
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload apt-android-5 universal APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.names.outputs.prefix }}-apt-android-5-universal
+          path: dist/apt-android-5/*_universal.apk
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload apt-android-5 arm64-v8a APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.names.outputs.prefix }}-apt-android-5-arm64-v8a
+          path: dist/apt-android-5/*_arm64-v8a.apk
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload apt-android-5 armeabi-v7a APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.names.outputs.prefix }}-apt-android-5-armeabi-v7a
+          path: dist/apt-android-5/*_armeabi-v7a.apk
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload apt-android-5 x86_64 APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.names.outputs.prefix }}-apt-android-5-x86_64
+          path: dist/apt-android-5/*_x86_64.apk
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload apt-android-5 x86 APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.names.outputs.prefix }}-apt-android-5-x86
+          path: dist/apt-android-5/*_x86.apk
+          if-no-files-found: error
+          retention-days: 1
 
   lint:
     name: Lint (debug)
@@ -136,10 +220,10 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
-      - name: Download debug APKs
+      - name: Download x86_64 debug APK
         uses: actions/download-artifact@v8
         with:
-          name: termux-debug-apk-apt-android-7
+          name: ${{ needs.apk.outputs.x86_64_artifact }}
           path: apk
 
       - name: Verify x86_64 APK is present
