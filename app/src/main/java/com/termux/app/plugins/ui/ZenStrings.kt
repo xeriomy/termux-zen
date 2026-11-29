@@ -28,6 +28,10 @@ object ZenStrings {
     const val DISABLED_LABEL = "Disabled"
     const val INVALID_LABEL = "Invalid"
     const val OVERRIDDEN_LABEL = "Overridden"
+    const val REVOKED_LABEL = "Revoked"
+    const val REVOKED_NOTICE =
+        "The signed catalog has revoked this plugin version. Its files, enabled state and your settings are kept; you can disable, uninstall or customize it yourself."
+    const val REVOKED_INSTALL_LABEL = "Revoked by catalog"
     const val SETTINGS_TITLE = "Settings"
     const val RESET_SETTINGS = "Reset to defaults"
     const val CONTRIBUTIONS_TITLE = "What it changes"

@@ -20,6 +20,10 @@ object ZenApi {
     const val MAX_INDEX_BYTES = 256 * 1024
     const val MAX_SIGNATURE_BYTES = 8 * 1024
     const val MAX_CATALOG_ENTRIES = 500
+    // Additive catalog extension: revocation list and an optional second pin.
+    const val MAX_REVOKED_ENTRIES = 100
+    const val REVOKED_AFFECTED_MAX_LENGTH = 72
+    const val REASON_MAX_LENGTH = 256
 
     // Manifest bounds.
     const val MAX_CONTRIBUTIONS = 16

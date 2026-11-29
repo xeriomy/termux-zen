@@ -8,9 +8,9 @@ app never downloads or runs Java/Kotlin bytecode, JARs, DEX, native code, or scr
 Status: **API v2** implemented in `com.termux.app.plugins` (Kotlin core) and
 `com.termux.app.plugins.ui` (Jetpack Compose hub + editor). The v2 rewrite replaces the
 v1 MVP (one fixed type per plugin, no settings, XML tab manager). Local verification:
-85 pure-JVM core tests green and the full Kotlin/Compose sources compile-checked on the
-aarch64 host; x86_64 CI results are recorded in `TESTING.md`. Device verification of the
-manual checklist remains pending.
+104 pure-JVM core tests green via `:app:pluginCoreTest` and the full Kotlin/Compose sources
+compile-checked on the aarch64 host; x86_64 CI results are recorded in `TESTING.md`. Device
+verification of the manual checklist remains pending.
 
 ## Documents
 
@@ -19,6 +19,7 @@ manual checklist remains pending.
 | [AUDIT.md](AUDIT.md) | Phase 0 repository audit of the v1 baseline (historical) |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | v2 components, storage, lifecycle, extension points, versioning |
 | [PLUGIN_FORMAT.md](PLUGIN_FORMAT.md) | plugin.json, settings schema, contributions, signed index, installed state |
+| [CATALOG_FORMAT.md](CATALOG_FORMAT.md) | Canonical signed-index extension: revocation list + dual-key pins (mirrored from the plugins repo) |
 | [THREAT_MODEL.md](THREAT_MODEL.md) | Assets, trust boundaries, threats, mitigations, residual risks |
 | [TESTING.md](TESTING.md) | Exact commands, local v2 results, CI history, device checklist |
 | [ROADMAP.md](ROADMAP.md) | v2 limitations, next milestones, acceptance criteria |
@@ -59,13 +60,17 @@ Bundled plugins are not installed automatically, so uninstall stays permanent.
   SHA-256 rechecks, atomic registry writes, quarantine, staged commits and rollback.
 - Fail-closed runtime; dependency floors, cycle detection, cascading disable/uninstall;
   exclusive theme/extra-keys providers; generation counter for cross-activity refresh.
-- Signed HTTPS catalog with pinned RSA key (≥2048-bit), artifact size/hash/identity checks;
-  bundled assets trusted via the APK signature.
+- Signed HTTPS catalog with one or two pinned RSA keys (≥2048-bit), artifact
+  size/hash/identity checks; additive signed revocation list blocks new installs
+  of revoked entries and labels installed revoked copies without deleting data;
+  bundled assets trusted via the APK signature. See
+  [CATALOG_FORMAT.md](CATALOG_FORMAT.md).
 - Compose hub (Material 3, dark): searchable installed list, browse, merged detail card,
   editor with contribution and setting-value forms; confirmation gates for cascades,
   exclusive swaps and uninstall.
 - v1 → v2 migration at startup (best-effort, registry backup kept).
-- 85 pure-JVM core tests + existing app/emulator suites; x86_64 CI with APK, lint and an
+- 104 pure-JVM core tests (`:app:pluginCoreTest`) + existing app/emulator suites
+  (`verifyUnitTests`); x86_64 CI (`run_tests.yml` + `debug_build.yml`) with APK, lint and an
   emulator smoke job covering the new hub.
 
 ## What is not implemented
@@ -73,7 +78,8 @@ Bundled plugins are not installed automatically, so uninstall stays permanent.
 - No repository URL/key configured in this build (catalog path inert).
 - No automatic dependency installation; no font/binary plugins; no executable plugins
   (by design).
-- No revocation/expiry/replay protection for the catalog; no crash journal.
+- No catalog expiry/replay protection and no crash journal (revocation and
+  dual-key rotation are implemented; see [CATALOG_FORMAT.md](CATALOG_FORMAT.md)).
 - No physical-device verification yet; accessibility audit pending.
 
 See [ROADMAP.md](ROADMAP.md) for the full list and next steps.
@@ -85,12 +91,16 @@ See [ROADMAP.md](ROADMAP.md) for the full list and next steps.
 ```gradle
 buildConfigField "String", "TERMUX_PLUGIN_REPOSITORY_URL", "\"\""
 buildConfigField "String", "TERMUX_PLUGIN_REPOSITORY_PUBLIC_KEY", "\"\""
+buildConfigField "String", "TERMUX_PLUGIN_REPOSITORY_PUBLIC_KEY_2", "\"\""
 ```
 
 Set the URL to an HTTPS base containing `index.json` and `index.json.sig`, and the key to a
-Base64 X.509 RSA public key of at least 2048 bits. Leaving either empty disables the
-catalog; bundled plugins and local creation remain available. Format and signature rules:
-[PLUGIN_FORMAT.md](PLUGIN_FORMAT.md) §5.
+Base64 X.509 RSA public key of at least 2048 bits. No URL or key value is committed here —
+the remote is not created yet. An empty URL or two empty pins disables the catalog; bundled
+plugins and local creation remain available. The second pin is optional: set both pins in
+one release to accept an index signed by either key, so a later key rotation needs only a
+re-signed index, not a new app release. Format and signature rules:
+[PLUGIN_FORMAT.md](PLUGIN_FORMAT.md) §5 and [CATALOG_FORMAT.md](CATALOG_FORMAT.md).
 
 ## Non-negotiable constraints
 

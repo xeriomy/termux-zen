@@ -214,7 +214,27 @@ fun PluginRow(
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     StatusChip(item.status)
+                    if (item.revokedReason != null) {
+                        Text(
+                            ZenStrings.REVOKED_LABEL,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
                     item.manifest?.contributionTypes?.take(3)?.forEach { TypeChip(it) }
+                }
+                if (item.revokedReason != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        item.revokedReason ?: "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis
+                    )
                 }
                 if (item.status is PluginRuntime.Status.Invalid) {
                     Spacer(Modifier.height(4.dp))

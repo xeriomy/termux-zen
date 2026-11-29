@@ -25,8 +25,9 @@ Compose hub). Audience: maintainers.
   static catalog with pinned RSA key, no code execution, no writes to user data.
 - **v1 → v2 migration** at startup (best-effort, registry backup kept).
 - Kotlin 2.4.21 + Compose BOM 2025.10.00 chosen to keep **minSdk 21** (Android 5/6).
-- 85 pure-JVM core tests (parser, settings, archive, store, runtime, installer, migration,
-  repository signatures, bundled artifacts) + the existing app/emulator suites; x86_64 CI
+- 104 pure-JVM core tests (parser, settings, archive, store, runtime, installer, migration,
+  repository signatures, revocation/dual-key, bundled artifacts) via `:app:pluginCoreTest` + the existing
+  app/emulator suites via `verifyUnitTests`; x86_64 CI (`run_tests.yml` + `debug_build.yml`)
   with APK, lint and an emulator smoke job covering the new hub.
 
 ## 2. Deliberate limitations
@@ -35,8 +36,9 @@ Compose hub). Audience: maintainers.
 2. **No automatic dependency installation**; the UI shows dependency state.
 3. **One active theme and one active extra-keys provider**; presets and terminal settings
    can come from multiple plugins (settings merge in id order, later wins).
-4. **No repository configured in this build** (`TERMUX_PLUGIN_REPOSITORY_URL`/`_KEY` empty);
-   bundled plugins and user creations are the installable content.
+4. **No repository configured in this build** (URL and both pin fields empty);
+   bundled plugins and user creations are the installable content. The optional second
+   pin is part of the additive signed-index extension in `CATALOG_FORMAT.md`.
 5. **App-private state only**: contributions are invisible to Termux:Styling/companions.
 6. **`terminal_settings` applies on interactive-terminal reloads**; service-only paths
    (`RUN_COMMAND`) keep file/default values.
@@ -45,7 +47,9 @@ Compose hub). Audience: maintainers.
    TESTING.md remains open (TalkBack, large font, Android 7/10/14 matrix).
 8. **Crash recovery is best-effort** around the update commit window (fail closed +
    orphan cleanup, no journal yet).
-9. **No catalog revocation/expiry/replay protection**; key rotation needs an app release.
+9. **No catalog expiry/replay protection.** Signed revocation and two-key rotation are
+   implemented (one release with both pins accepts a re-signed index); no monotonic index
+   version or expiry is added.
 10. **No same-UID isolation** from companion apps (hashes detect tampering, fail closed).
 11. **Editor scope**: dependencies are shown but not editable in the form (raw JSON mode
     can change them); no icon/binary assets; no plugin-to-plugin settings references.
@@ -63,7 +67,8 @@ Compose hub). Audience: maintainers.
 ### M2 — Repository operations
 - Signing tool for `index.json`/`index.json.sig` from a directory of ZIPs; key-generation
   docs; sample repository.
-- Expiry/monotonic index version (replay protection), key rotation via signed next-key.
+- Expiry/monotonic index version (replay protection); promote the optional second pin
+  to an automated build/CI cutover once a GitHub remote and production key custody exist.
 - Dependency-first install flow (opt-in auto-install only with explicit user consent).
 
 ### M3 — Crash-safe lifecycle

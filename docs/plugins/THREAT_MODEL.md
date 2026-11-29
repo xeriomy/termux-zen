@@ -176,8 +176,9 @@ is trusted to confirm installs, enables, uninstalls, and their own edits.
 
 - **Same-UID companion apps** can modify plugin files and the registry (existing Termux
   trust boundary; they already share `$HOME`).
-- **No revocation or expiry**; a compromised signing key can serve malicious declarative
-  content until a new APK pins a new key; old signed indexes can be replayed (§6.2).
+- **No expiry**; a compromised signing key can serve malicious declarative content until a
+  signed revocation and/or key rotation is published; old signed indexes can be replayed
+  (§6.1, §6.2).
 - **No anti-rollback across app installs** (uninstall clears app-private plugin state).
 - **Crash consistency is best-effort** around the update commit window.
 - **No automatic dependency installation.**
@@ -190,11 +191,21 @@ is trusted to confirm installs, enables, uninstalls, and their own edits.
 
 ### 6.1 Catalog expiry and revocation
 
-The index has `schemaVersion`, `repository`, `plugins` — no `generatedAt`, `expiresAt`,
-sequence number, or revocation list. Removing an entry prevents new installs but does not
-disable installed copies. Revocation currently means an app release. Remote catalog
-remains **disabled** in this build (both build fields empty); bundled plugins and local
-creation do not depend on it.
+The index keeps `schemaVersion`, `repository`, `plugins` and now accepts an **optional
+signed `revoked` list** (id, optional `affected` version constraint, optional reason) plus
+a second public-key pin. Exact fields and semantics are in
+[CATALOG_FORMAT.md](CATALOG_FORMAT.md), whose canonical copy is in the plugins repository.
+A revoked catalog entry cannot be newly installed or updated. An installed copy whose id
+and version match a revocation is labeled **Revoked** with its reason; its files, enabled
+state, version and user settings are **not** deleted or changed, and user-configuration
+precedence is unchanged. A revocation may name an id absent from `plugins`. Removing an
+entry still also stops new installs.
+
+There is still no `generatedAt`, `expiresAt`, sequence number or monotonic counter, so an
+old signed index can be replayed (§6.2). Two pinned keys let one app release accept an index
+signed by either key, so a key rotation needs only a re-signed index — but that release must
+have been built with **both** pins. Remote catalog remains **disabled** in this build (URL
+and both pins empty); bundled plugins and local creation do not depend on it.
 
 ### 6.2 Replay and downgrade protection
 
@@ -220,15 +231,16 @@ of the document.
 
 ### 6.5 Signing-key generation, custody, rotation, production configuration
 
-No production plugin-signing key exists in this repository; both build fields are empty
-and the catalog path is inert. The format expects a Base64 X.509 RSA public key ≥2048 bits
-pinned at build time and `SHA256withRSA` over the exact index bytes; the app never needs
-the private key. Key generation, offline custody, backup, a signing tool, and dual-key
-rotation are not implemented. The debug APK uses the committed, intentionally untrusted
+No production plugin-signing key exists in this repository; the URL and both pin fields are
+empty and the catalog path is inert. The format expects Base64 X.509 RSA public keys ≥2048
+bits pinned at build time and `SHA256withRSA` over the exact index bytes; the app never
+needs the private key. The verifier accepts a signature from either of two pins; the
+separate plugins repository provides key generation, offline custody notes, a signing tool
+and dual-key verification. The debug APK uses the committed, intentionally untrusted
 `app/testkey_untrusted.jks` and must not be distributed; release signing is unchanged from
-upstream and no release secret is present. Before enabling a remote catalog: offline
-key-generation/custody procedure, rotation/revocation plan, production build configuration
-kept out of source control, and expiry/replay/rotation tests.
+upstream and no release secret is present. Before enabling a remote catalog: choose and
+custody production keys offline, build a release pinning both current and next key, keep
+build configuration out of source control, and add expiry/replay tests.
 
 ## 7. Reporting
 

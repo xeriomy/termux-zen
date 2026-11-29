@@ -115,8 +115,19 @@ object PluginManager {
 
     fun repositoryConfigured(): Boolean =
         BuildConfig.TERMUX_PLUGIN_REPOSITORY_URL.isNotEmpty() &&
-            BuildConfig.TERMUX_PLUGIN_REPOSITORY_PUBLIC_KEY.isNotEmpty()
+            (BuildConfig.TERMUX_PLUGIN_REPOSITORY_PUBLIC_KEY.isNotEmpty() ||
+                BuildConfig.TERMUX_PLUGIN_REPOSITORY_PUBLIC_KEY_2.isNotEmpty())
 
-    fun newRepositoryClient(): PluginRepository =
-        PluginRepository(BuildConfig.TERMUX_PLUGIN_REPOSITORY_URL, BuildConfig.TERMUX_PLUGIN_REPOSITORY_PUBLIC_KEY)
+    /**
+     * Both pins are passed to the verifier; an empty pin is ignored. A build that sets
+     * both the current and the next key accepts an index signed by either, so rotating
+     * the signing key needs only a re-signed index, not a new app release.
+     */
+    fun newRepositoryClient(): PluginRepository = PluginRepository(
+        BuildConfig.TERMUX_PLUGIN_REPOSITORY_URL,
+        listOf(
+            BuildConfig.TERMUX_PLUGIN_REPOSITORY_PUBLIC_KEY,
+            BuildConfig.TERMUX_PLUGIN_REPOSITORY_PUBLIC_KEY_2
+        )
+    )
 }

@@ -262,18 +262,21 @@ fun BrowseScreen(controller: HubController) {
             items(catalog.entries, key = { it.id }) { entry ->
                 val installedVersion = controller.installed.firstOrNull { it.record.id == entry.id }?.record?.version
                 val isUpdate = installedVersion != null && entry.version > installedVersion
+                val revokedReason = entry.revoked?.reason
                 BrowseCard(
                     title = entry.name,
                     description = entry.description ?: "",
                     version = entry.version.raw,
                     types = entry.types,
                     installedVersion = installedVersion?.raw,
+                    revokedReason = revokedReason,
                     buttonLabel = when {
+                        revokedReason != null -> ZenStrings.REVOKED_INSTALL_LABEL
                         isUpdate -> ZenStrings.UPDATE_PLUGIN
                         installedVersion != null -> ZenStrings.INSTALLED_LABEL
                         else -> ZenStrings.INSTALL_PLUGIN
                     },
-                    enabled = installedVersion == null || isUpdate,
+                    enabled = revokedReason == null && (installedVersion == null || isUpdate),
                     onInstall = { controller.installCatalogEntry(entry) }
                 )
             }
@@ -299,6 +302,7 @@ fun BrowseCard(
     installedVersion: String?,
     buttonLabel: String,
     enabled: Boolean = true,
+    revokedReason: String? = null,
     onInstall: () -> Unit
 ) {
     Card(
@@ -323,6 +327,18 @@ fun BrowseCard(
                                     .padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }
+                        if (revokedReason != null) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                ZenStrings.REVOKED_LABEL,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
                     }
                     Text(
                         if (installedVersion != null) "$version · ${ZenStrings.INSTALLED_LABEL} $installedVersion" else version,
@@ -337,6 +353,12 @@ fun BrowseCard(
                 Text(description, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
+            if (revokedReason != null) {
+                Spacer(Modifier.height(6.dp))
+                Text(revokedReason, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             if (types.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
@@ -392,7 +414,26 @@ fun DetailScreen(controller: HubController, id: String) {
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         StatusChip(item.status)
+                        if (item.revokedReason != null) {
+                            Text(
+                                ZenStrings.REVOKED_LABEL,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
                         manifest?.contributionTypes?.forEach { TypeChip(it) }
+                    }
+                    if (item.revokedReason != null) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "${ZenStrings.REVOKED_LABEL}: ${item.revokedReason}\n${ZenStrings.REVOKED_NOTICE}",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
                     }
                     if (item.status is PluginRuntime.Status.Invalid) {
                         Spacer(Modifier.height(8.dp))

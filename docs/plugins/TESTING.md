@@ -31,6 +31,9 @@ still cannot run because the NDK prebuilts are x86_64-only.
 
 ## 2. Local v2 verification (executed)
 
+Counts in this section are the results recorded for each revision at the time; the current
+CI gates and their counts are in §6.
+
 ### 2.1 Pure-JVM core compile + unit tests (standalone Kotlin compiler)
 
 The plugin core is pure JVM by design (org.json + java.io + java.security + Guava
@@ -53,6 +56,11 @@ cd app && java -cp "test-out:core-out:stdlib.jar:json.jar:guava.jar:junit.jar:ha
 
 Result (this revision): `KOTLIN_COMPILE_EXIT=0`, `TEST_COMPILE_EXIT=0`,
 **`OK (85 tests)`** in ~4 s.
+
+The count above is the standalone-compiler record for that earlier revision. The current
+CI gate is the named Gradle task `:app:pluginCoreTest`, which runs the same JVM classes on
+the debug unit-test classpath and reports **95 tests** (the extra cases added since the
+standalone run); see §6.
 
 | Test class | Tests | Covers |
 | --- | ---: | --- |
@@ -244,6 +252,60 @@ the editor). `:terminal-emulator:testDebugUnitTest`
 checks the merged card, then opens Edit and asserts the generated **ALL-CAPS key labels**
 setting and **Reset to defaults** there; that smoke and the §5 checklist are CI/device work.
 
+### 2.10 Signed revocation list + dual-key rotation (this revision)
+
+Additive extension, format in [CATALOG_FORMAT.md](CATALOG_FORMAT.md) (canonical copy in
+`termux-zen-plugins/docs/CATALOG_FORMAT.md`). No new plugin capability; no expiry, replay
+counter or monotonic index version. App changes: `PluginRepository` parses/validates the
+signed `revoked` list, refuses revoked artifacts before download, and verifies against
+either of two pins; the hub labels installed revoked copies without deleting data or
+changing precedence. `app/build.gradle` gains an **empty** optional second-pin field.
+
+Executed on the Termux/aarch64 host with the Termux-prefix aapt2 override:
+
+```bash
+./gradlew --no-daemon :app:pluginCoreTest :app:testDebugUnitTest \
+  :terminal-emulator:testDebugUnitTest :app:compileDebugKotlin \
+  -Pandroid.aapt2FromMavenOverride=/data/data/com.termux/files/usr/bin/aapt2 --console=plain
+python3 scripts/check-unit-tests.py app/build/test-results/plugin-core --min-tests 95 \
+  --expect-class com.termux.app.plugins.PluginCatalogExtensionTest --label plugin-core
+python3 scripts/check-unit-tests.py app/build/test-results/testDebugUnitTest --min-tests 104 \
+  --expect-class com.termux.app.plugins.PluginCatalogExtensionTest --label app
+python3 scripts/check-unit-tests.py terminal-emulator/build/test-results/testDebugUnitTest --min-tests 146
+```
+
+Result: `:app:pluginCoreTest` **104 tests / 0 failures** (was 95; nine new cases for
+old-format compatibility, revocation parsing/semantics/negatives, revoked-download refusal
+and dual-pin verify/tamper/weak-key), `:app:testDebugUnitTest` **113 / 0 failures** (was
+104), `:terminal-emulator:testDebugUnitTest` **146 / 0 failures**. `:app:compileDebugKotlin`
+BUILD SUCCESSFUL (Compose UI changes compile). APK assembly, lint and emulator remain CI
+only on this host.
+
+Plugins repository (same host; no private key used by CI or tests — throwaway keys are
+generated in temp directories):
+
+```bash
+python3 -m py_compile tools/*.py tests/*.py
+javac -d "$TMPDIR/javac-out" tools/CatalogKeyTool.java
+python3 -m unittest discover -s tests -v
+python3 tools/plugin_validate.py artifacts/*.zip plugins/*/plugin.json
+python3 tools/index_tool.py build-index --out "$TMPDIR/index.rebuilt.json"
+cmp index.json "$TMPDIR/index.rebuilt.json"
+python3 tools/index_tool.py verify-index
+java tools/CatalogKeyTool.java verify --key keys/repository_public_key.b64 \
+  --index index.json --sig index.json.sig
+python3 tools/check_no_private_keys.py
+```
+
+Result: **29 tests OK** (was 20); every committed artifact and source validates; the
+rebuilt index is byte-for-byte identical (`1310` bytes, sha256
+`217cec6cbb7aad6015784dd706bc9358145183a9447103168f0fb1051d1ac120`) and verifies against
+the committed RSA-3072 pin; key hygiene reports no private material in 24 tracked files.
+The new tests cover: two-pin acceptance of either key and rejection of a third, tampered,
+malformed and untrusted pins; revocation comparator semantics; malformed/duplicate/oversized
+revocation records; deterministic normalized `revoked` output; revoked-artifact flagging in
+a signed index; revoked-list drift; and byte-for-byte acceptance of the old-format index.
+
 ## 3. What local verification does not cover
 
 - APK assembly, resource linking, manifest merge, dexing, lint and NDK builds — CI.
@@ -259,9 +321,13 @@ setting and **Reset to defaults** there; that smoke and the §5 checklist are CI
 With SDK platform 36 + build-tools 36.0.0 + NDK 29.0.14206865 installed, no overrides:
 
 ```bash
-./gradlew :app:testDebugUnitTest          # full app suite (104 tests in this revision)
-./gradlew :terminal-emulator:testDebugUnitTest
-./gradlew :app:assembleDebug
+# The same named tasks CI uses (see §6):
+./gradlew :app:pluginCoreTest             # declarative plugin gate (104 tests)
+./gradlew verifyUnitTests                 # all modules, debug and release variants
+python3 scripts/check-unit-tests.py app/build/test-results/plugin-core --min-tests 95
+python3 scripts/check-unit-tests.py app/build/test-results/testDebugUnitTest --min-tests 104
+python3 scripts/check-unit-tests.py terminal-emulator/build/test-results/testDebugUnitTest --min-tests 146
+./gradlew :app:assembleDebug              # five APKs + universal
 ./gradlew :app:lintDebug
 ```
 
@@ -304,22 +370,55 @@ safety, invalid-state recovery or accessibility.
 
 ## 6. x86_64 CI
 
-Workflow: `.github/workflows/plugin-verification.yml` (push to `master`/`plugins-system`,
-PRs to `master`, `workflow_dispatch` once on the default branch).
+Two workflows, both on `ubuntu-24.04` with Temurin 17, SDK 36/build-tools 36/NDK r29 and
+Gradle build caching (`gradle/actions/setup-gradle`). No gate is defined twice.
 
-`build-and-test` (ubuntu-24.04, Temurin 17, SDK 36/build-tools 36/NDK r29): plugin tests →
-full app suite → gate `scripts/check-unit-tests.py --min-tests 104` (104 tests in this
-revision; the historical `FileReceiverActivityTest` Robolectric-teardown quarantine is still
-encoded and only matches its exact message) → emulator unit tests → `assembleDebug` →
-APK checksums → `lintDebug`. Artifacts: `termux-debug-apk`, `plugin-verification-reports`.
+**`.github/workflows/run_tests.yml`** (`name: Unit tests`) — all JVM gates. Triggers:
+push to `master`/`android-10`/`plugins-system`, PRs to `master`/`android-10`, and
+`workflow_dispatch`.
 
-`emulator-smoke` (API 34 x86_64, KVM enabled via `sudo chmod 0666 /dev/kvm`): fresh
-install → first launch/bootstrap → terminal command with zero plugins → Settings →
-Plugins → hub empty state → Get plugins (bundled + not-configured catalog) → install
-Dev Terminal via the confirmation dialog → registry check → detail screen shows the merged
-header/Details/description card and contribution previews → Edit shows the generated
-**ALL-CAPS key labels** setting and **Reset to defaults** → force-stop/relaunch persistence.
-Evidence artifact: screenshots, UI dumps, registry, logcat.
+- `wrapper-validation`: `gradle/actions/wrapper-validation` checks the Gradle distribution
+  checksum. It is a separate job so a wrapper problem is visible on its own.
+- `unit-tests`: `scripts/check-unit-tests.py` gates each suite, writing every result to
+  `$GITHUB_STEP_SUMMARY`:
+  - `:app:pluginCoreTest` (named Gradle task in `app/build.gradle`, report in
+    `app/build/test-results/plugin-core`) — **104 tests**, `--min-tests 95`, plus
+    `--expect-class` pins for `BundledPluginsTest`, `PluginParserTest`,
+    `PluginRepositoryTest` and `PluginCatalogExtensionTest`.
+  - `:app:testDebugUnitTest` via the `verifyUnitTests` aggregate task in the root
+    `build.gradle` — **113 tests**, `--min-tests 104`, with `--expect-class` pins for the
+    plugin, catalog-extension, extra-keys and `TermuxActivityTest` cases.
+  - `:terminal-emulator:testDebugUnitTest` — **146 tests**, `--min-tests 146`.
+  - The release-variant app and terminal-emulator suites (the old `./gradlew test` coverage,
+    now explicit and failure-gated).
+  The gate has no quarantine: every failure or error fails the job, and it also fails if
+  Gradle exited non-zero or if an expected test class did not run. Artifact:
+  `unit-test-reports` (all four suites' XML and HTML reports).
+
+**`.github/workflows/debug_build.yml`** (`name: Build`) — application build gates. Triggers:
+push to `master`/`plugins-system`/`github-releases/**`, PRs to `master`/`android-10`, and
+`workflow_dispatch`.
+
+- `apk`: both bootstrap variants are built by `scripts/build-apks.sh` (version-name and
+  Semver 2.0.0 validation, `assembleDebug`, assertion of all five APK files, and a
+  reproducible `*_sha256sums` manifest). Each variant is staged into `dist/<variant>`
+  with its APKs, manifest and `output-metadata.json`. Artifacts:
+  `termux-debug-apk-apt-android-7` and `termux-debug-apk-apt-android-5`.
+- `lint`: `:app:lintDebug` in its own job, so a lint failure cannot suppress emulator
+  evidence. Artifact: `lint-report`.
+- `emulator-smoke` (API 34 x86_64, KVM enabled via `sudo chmod 0666 /dev/kvm`): fresh
+  install → first launch/bootstrap → terminal command with zero plugins → Settings →
+  Plugins → hub empty state → Get plugins (bundled + not-configured catalog) → install
+  Dev Terminal via the confirmation dialog → registry check → detail screen shows the merged
+  header/Details/description card and contribution previews → Edit shows the generated
+  **ALL-CAPS key labels** setting and **Reset to defaults** → force-stop/relaunch persistence.
+  It downloads only `termux-debug-apk-apt-android-7`. Evidence artifact:
+  `emulator-smoke-evidence` (screenshots, UI dumps, registry, logcat).
+
+Both workflows use `concurrency` with `cancel-in-progress`, so a superseded push stops its
+earlier run. Artifacts are retained for 3 days; the `Dev build` workflow keeps its
+per-APK artifacts for 1 day. See [`docs/CI_WORKFLOWS.md`](../CI_WORKFLOWS.md) for the full
+workflow/script map.
 
 ### 6.1 v2 executed runs
 
@@ -346,7 +445,8 @@ v1 code only; they are not evidence for the v2 rewrite.
 
 - Physical devices and the Android 21–35 matrix (Compose line chosen keeps minSdk 21;
   core avoids API-26-only `java.util.Base64`/`java.nio.file` — Guava BaseEncoding is used).
-- Real signed repository (build fields empty; parser/verifier unit-tested only).
+- Real signed repository (URL and both pins empty; parser/verifier/revocation/dual-key
+  paths unit-tested with throwaway and committed keys only). No remote or published index.
 - Release build/R8 (activity + FileProvider are manifest-declared; no reflection).
 - Companion apps alongside the new APK.
 - Multi-process stress (UI serializes on one executor).

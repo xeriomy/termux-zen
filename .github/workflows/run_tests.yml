@@ -1,26 +1,139 @@
 name: Unit tests
 
+# All JVM verification gates live here: wrapper validation, the declarative
+# plugin core, the full app suite (with its count gate) and the terminal
+# emulator suite (with the same gate). Build, lint and device smoke live in
+# debug_build.yml. One gate, one home.
 on:
   push:
     branches:
       - master
       - android-10
+      - plugins-system
   pull_request:
     branches:
       - master
       - android-10
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unit-tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  testing:
-    runs-on: ubuntu-latest
+  wrapper-validation:
+    name: Gradle wrapper
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-    - name: Clone repository
-      uses: actions/checkout@v6
-    - name: Setup java 17
-      uses: actions/setup-java@v5
-      with:
-        distribution: 'temurin'
-        java-version: '17'
-    - name: Execute tests
-      run: |
-        ./gradlew test
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Validate Gradle wrapper checksum
+        uses: gradle/actions/wrapper-validation@v6
+
+  unit-tests:
+    name: JVM suites (all modules)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install SDK platform, build tools and NDK
+        # Kept in sync with gradle.properties (compileSdkVersion/ndkVersion).
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865"
+
+      - name: Set up Gradle (caching)
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Declarative plugin core tests
+        id: plugin-core
+        run: |
+          set +e
+          ./gradlew :app:pluginCoreTest --console=plain
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Gate - declarative plugin core
+        run: |
+          python3 scripts/check-unit-tests.py \
+            app/build/test-results/plugin-core \
+            --label "declarative plugin core" \
+            --min-tests 95 \
+            --expect-class com.termux.app.plugins.BundledPluginsTest \
+            --expect-class com.termux.app.plugins.PluginParserTest \
+            --expect-class com.termux.app.plugins.PluginRepositoryTest \
+            --expect-class com.termux.app.plugins.PluginCatalogExtensionTest \
+            --gradle-exit "${{ steps.plugin-core.outputs.exit_code }}" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: All module unit tests (debug and release variants)
+        id: all-tests
+        run: |
+          set +e
+          ./gradlew verifyUnitTests --continue --console=plain
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Gate - app suite
+        run: |
+          python3 scripts/check-unit-tests.py \
+            app/build/test-results/testDebugUnitTest \
+            --label "app unit tests" \
+            --min-tests 104 \
+            --expect-class com.termux.app.plugins.BundledPluginsTest \
+            --expect-class com.termux.app.plugins.PluginCatalogExtensionTest \
+            --expect-class com.termux.app.terminal.io.MacroKeySequenceTest \
+            --expect-class com.termux.app.TermuxActivityTest \
+            --gradle-exit "${{ steps.all-tests.outputs.exit_code }}" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Gate - terminal emulator suite
+        run: |
+          python3 scripts/check-unit-tests.py \
+            terminal-emulator/build/test-results/testDebugUnitTest \
+            --label "terminal emulator unit tests" \
+            --min-tests 146 \
+            --expect-class com.termux.terminal.TerminalTest \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The legacy `./gradlew test` also ran the release variants; keep that
+      # coverage visible instead of letting a green debug suite hide it.
+      - name: Gate - release variants (app and terminal emulator)
+        run: |
+          set -euo pipefail
+          python3 scripts/check-unit-tests.py \
+            app/build/test-results/testReleaseUnitTest \
+            --label "app unit tests (release)" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 scripts/check-unit-tests.py \
+            terminal-emulator/build/test-results/testReleaseUnitTest \
+            --label "terminal emulator unit tests (release)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-test-reports
+          path: |
+            app/build/test-results/plugin-core
+            app/build/reports/tests/plugin-core
+            app/build/test-results/testDebugUnitTest
+            app/build/reports/tests/testDebugUnitTest
+            app/build/test-results/testReleaseUnitTest
+            app/build/reports/tests/testReleaseUnitTest
+            terminal-emulator/build/test-results/testDebugUnitTest
+            terminal-emulator/build/reports/tests/testDebugUnitTest
+            terminal-emulator/build/test-results/testReleaseUnitTest
+            terminal-emulator/build/reports/tests/testReleaseUnitTest
+          if-no-files-found: warn
+          retention-days: 3

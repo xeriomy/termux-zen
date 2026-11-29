@@ -50,7 +50,7 @@ com.termux.app.plugins
 ├── PluginStore            # registry + installed documents, atomic writes, quarantine
 ├── PluginRuntime          # active contributions, fail-closed reload, generation counter
 ├── PluginInstaller        # install/update/uninstall/enable/disable/settings/duplicate
-├── PluginRepository       # signed catalog client (HTTPS, pinned RSA key, no redirects)
+├── PluginRepository       # signed catalog client (HTTPS, 1-2 pinned RSA keys, revocation, no redirects)
 ├── PluginMigration        # best-effort v1 → v2 conversion
 ├── PluginManager          # app-scoped facade, single executor, main-thread results
 └── PluginExporter         # shareable ZIP into cache (FileProvider)

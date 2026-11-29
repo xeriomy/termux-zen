@@ -66,10 +66,16 @@ android {
 
         buildConfigField "String", "TERMUX_PACKAGE_VARIANT", "\"" + project.ext.packageVariant + "\"" // Used by TermuxApplication class
 
-        // Plugin catalog is disabled until a repository URL and its pinned RSA public key
-        // (Base64 X.509, 2048 bits or stronger) are configured at build time.
-        buildConfigField "String", "TERMUX_PLUGIN_REPOSITORY_URL", "\"\""
-        buildConfigField "String", "TERMUX_PLUGIN_REPOSITORY_PUBLIC_KEY", "\"\""
+        // Published plugin catalog: API v2 signed index at the root of the
+        // xeriomy/termux-zen-plugins repository. The pin is the single-line
+        // Base64 X.509 SPKI from that repository's keys/repository_public_key.b64,
+        // which verifies index.json.sig. The optional second pin is empty (unset):
+        // a future build can add the next key so one release trusts both during a
+        // rotation. Formats and verification semantics are unchanged; a malformed
+        // or weak non-empty pin still fails closed in PluginRepository.
+        buildConfigField "String", "TERMUX_PLUGIN_REPOSITORY_URL", "\"https://raw.githubusercontent.com/xeriomy/termux-zen-plugins/main\""
+        buildConfigField "String", "TERMUX_PLUGIN_REPOSITORY_PUBLIC_KEY", "\"MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAphYjg32dfGqYAMvhix91eb04Xuu61z5HeEEmagbl+DY0yNbBF9Ftc1UzVWsQvDYz7JDqB8+6iil//ZsXwdJwNoJD95gPyErqaDEbK14oTyb/FeD3bzmJKxchdk1u3sKblQsE+j3J8GRPw0JWSDPsQknGvEdYNkWXXXKJr/nBfh4tFjYdopbicV8UeNrJKkZfJC3/kVfqEuA+ZKObwft9RLgK0RGMgTzecI3tUuQ7TWQpabhGYASks/4emrOVSx4YUyLXSqOaD9kX9DVbWjH428w82CVDfBwbk4ZGuvEfmPynxrdCcx84vI6+CY40y17jsGpb3DAG/FJgiK2G8AHsFibzWyi6UHjJRE26Pn3/c0F7Ec1yFBdP+YrPr2PXm9pwmcytc8jXAzYZcMHnDcJ89DiqRldhO8fUPiLs2vM78C8WKg0OE6FJFiDkujhpc4RwlmDq2pBs/sNQUjOKzEoZtXiNtYA6AqJVtohy4o4kJKK69W0kwYBmlYs8Q3S+QFETAgMBAAE=\""
+        buildConfigField "String", "TERMUX_PLUGIN_REPOSITORY_PUBLIC_KEY_2", "\"\""
 
         manifestPlaceholders.TERMUX_PACKAGE_NAME = "com.termux"
         manifestPlaceholders.TERMUX_APP_NAME = "Termux"
@@ -281,5 +287,32 @@ task downloadBootstraps() {
 afterEvaluate {
     android.applicationVariants.all { variant ->
         variant.javaCompileProvider.get().dependsOn(downloadBootstraps)
+    }
+}
+
+// A named, independently reported gate for the declarative plugin JVM tests.
+// It reuses the debug unit-test classpath, but writes its own XML/HTML report so
+// CI can gate the plugin core separately from the full app suite without the
+// two gates overwriting each other's evidence.
+afterEvaluate {
+    def debugTests = tasks.named("testDebugUnitTest", Test).get()
+    tasks.register("pluginCoreTest", Test) {
+        group = "verification"
+        description = "Run only the pure-JVM declarative plugin tests (com.termux.app.plugins.*)."
+
+        testClassesDirs = debugTests.testClassesDirs
+        classpath = debugTests.classpath
+        jvmArgs = debugTests.jvmArgs
+        systemProperties = debugTests.systemProperties
+        dependsOn(debugTests.dependsOn)
+
+        filter {
+            includeTestsMatching "com.termux.app.plugins.*"
+        }
+
+        reports {
+            html.outputLocation = layout.buildDirectory.dir("reports/tests/plugin-core")
+            junitXml.outputLocation = layout.buildDirectory.dir("test-results/plugin-core")
+        }
     }
 }

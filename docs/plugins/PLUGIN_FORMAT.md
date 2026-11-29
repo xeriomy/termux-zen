@@ -175,11 +175,23 @@ modified. Multiple enabled providers merge in plugin-id order (later wins).
 ## 5. Repository index
 
 Base URL and pinned RSA public key are compiled in as `TERMUX_PLUGIN_REPOSITORY_URL` /
-`TERMUX_PLUGIN_REPOSITORY_PUBLIC_KEY` (both empty in this build → catalog disabled).
+`TERMUX_PLUGIN_REPOSITORY_PUBLIC_KEY`, with an optional second pin
+`TERMUX_PLUGIN_REPOSITORY_PUBLIC_KEY_2` (all empty in this build → catalog disabled).
 The app downloads `<base>/index.json` (≤256 KiB) and `<base>/index.json.sig` (≤8 KiB,
 standard Base64, whitespace ignored). TLS is required but is not publisher authenticity:
-only a `SHA256withRSA` signature verifying against the pinned key (≥2048-bit RSA) is
-accepted. Redirects are refused.
+only a `SHA256withRSA` signature verifying against one of the configured pins
+(≥2048-bit RSA) is accepted. Redirects are refused. With only the primary pin the
+behavior is unchanged; setting both pins in one release lets a later re-signed
+catalog rotate keys without another app release. No key value is committed in
+`app/build.gradle`.
+
+The signed index may also carry an optional `revoked` list. Its exact fields,
+the `affected` version-constraint grammar, revocation behavior and the dual-key
+configuration shape are specified in [CATALOG_FORMAT.md](CATALOG_FORMAT.md)
+(the canonical copy is in the plugins repository and the two texts are
+identical). In short: a revoked entry cannot be newly installed or updated; an
+installed copy matching a revocation gets a "Revoked" badge and reason in the
+hub, with its files, enabled state, version and user settings left untouched.
 
 ```json
 {
@@ -207,6 +219,18 @@ be `https://`; `sha256` is 64 hex chars; `size` 1–524288. After download the a
 size + SHA-256, validates the artifact, and requires the document's id/version to match
 the signed entry exactly. `types` is display-only. Incompatible entries are shown but
 cannot be installed.
+
+An additive `revoked` array may sit after `plugins` (omitted = no revocations):
+
+```json
+"revoked": [
+  { "id": "com.example.midnight", "affected": "=1.0.0", "reason": "Bad 1.0.0 build" },
+  { "id": "com.example.gone" }
+]
+```
+
+`affected` is optional (`*` or `<`, `<=`, `=`, `>=`, `>` plus a Semver bound;
+absent = all versions). A revocation may name an id absent from `plugins`.
 
 ## 6. Installed state
 

@@ -1,0 +1,198 @@
+name: Canary release
+
+# One fixed pre-release at the `canary` tag, modelled on OpenChamber's canary
+# channel. It is rebuilt from current master and refreshed in place, so the
+# download URL never changes. Publishing happens only after the two existing
+# CI workflows are green for the exact commit being packaged.
+#
+# APK assembly, validation and checksums come from scripts/build-apks.sh.
+# scripts/canary-publish.sh is the only step that mutates GitHub state, and it
+# touches only refs/tags/canary and the canary release and its assets.
+on:
+  workflow_run:
+    workflows:
+      - Build
+      - Unit tests
+    types:
+      - completed
+    branches:
+      - master
+  schedule:
+    # Nightly refresh even when master is quiet (03:17 UTC).
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+# No permissions by default; each job gets only what it actually needs.
+permissions: {}
+
+concurrency:
+  group: canary-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Verify CI gates and select the commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    env:
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      IS_TRUSTED: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository) }}
+    outputs:
+      ready: ${{ steps.gate.outputs.ready }}
+      reason: ${{ steps.gate.outputs.reason }}
+      target_sha: ${{ steps.target.outputs.target_sha }}
+      canary_version: ${{ steps.target.outputs.canary_version }}
+      build_date: ${{ steps.target.outputs.build_date }}
+
+    steps:
+      # The trust gate runs BEFORE checkout. actions/checkout@v7 refuses fork
+      # pull request code in workflow_run unless allow-unsafe-pr-checkout is set;
+      # we never opt in, and an untrusted head_sha is never fetched at all.
+      - name: Gate on trust, green CI and freshness
+        id: gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          skip() {
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "reason=$1" >> "$GITHUB_OUTPUT"
+            printf 'Canary skipped (%s): %s\n' "$1" "$2" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+
+          [ "$IS_TRUSTED" = true ] \
+            || skip untrusted-event "canary only follows trusted pushes to master."
+
+          # If the current release already documents this commit, there is
+          # nothing to do (e.g. both CI workflows triggered this run).
+          body=$(gh api "repos/$REPO/releases/tags/canary" --jq '.body // ""' 2>/dev/null || true)
+          if printf '%s' "$body" | grep -Fq "$TARGET_SHA"; then
+            skip already-current "the canary pre-release already points at this commit."
+          fi
+
+          # Both pre-existing workflows must be green for this exact SHA. A
+          # pending run simply defers publishing until its completion event.
+          for workflow in "Build" "Unit tests"; do
+            conclusion=$(gh api "repos/$REPO/actions/runs?head_sha=$TARGET_SHA&event=push&per_page=100" \
+              --jq "[.workflow_runs[] | select(.name == \"$workflow\")] | sort_by(.created_at) | last | .conclusion // \"missing\"")
+            case "$conclusion" in
+              success) echo "Green: $workflow for $TARGET_SHA" ;;
+              *) skip ci-not-green "'$workflow' is '$conclusion' for $TARGET_SHA." ;;
+            esac
+          done
+
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          echo "reason=ci-green" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the gated commit
+        if: ${{ steps.gate.outputs.ready == 'true' }}
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TARGET_SHA }}
+
+      - name: Resolve version and build date
+        if: ${{ steps.gate.outputs.ready == 'true' }}
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_version=$(grep -m 1 -E '\s+versionName "([^"]+)"$' ./app/build.gradle \
+            | sed -r 's/\s+versionName "([^"]+)"$/\1/')
+          [ -n "$base_version" ] || { echo "::error::Could not read versionName from app/build.gradle"; exit 1; }
+          version_date=$(date -u +%Y%m%d)
+          build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          canary_version="$base_version-canary.$version_date.${TARGET_SHA:0:7}"
+          {
+            echo "target_sha=$TARGET_SHA"
+            echo "canary_version=$canary_version"
+            echo "build_date=$build_date"
+          } >> "$GITHUB_OUTPUT"
+          echo "Canary version: $canary_version"
+
+  build:
+    name: Build APKs (${{ matrix.package_variant }})
+    needs: prepare
+    if: ${{ needs.prepare.outputs.ready == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        package_variant: [ apt-android-7, apt-android-5 ]
+
+    steps:
+      - name: Check out the gated commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install SDK platform, build tools and NDK
+        # Kept in sync with gradle.properties, as in debug_build.yml.
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865"
+
+      - name: Set up Gradle (caching)
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Build, validate and checksum debug APKs
+        # Same helper as CI and stable releases; GITHUB_SHA is pinned to the
+        # commit that passed the gates so version tags cannot drift.
+        shell: bash
+        env:
+          PACKAGE_VARIANT: ${{ matrix.package_variant }}
+          BUILD_MODE: ci
+          GITHUB_SHA: ${{ needs.prepare.outputs.target_sha }}
+        run: bash scripts/build-apks.sh
+
+      - name: Upload canary APKs
+        uses: actions/upload-artifact@v7
+        with:
+          name: canary-apk-${{ matrix.package_variant }}
+          path: dist/${{ matrix.package_variant }}
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    name: Refresh the canary pre-release
+    needs: [ prepare, build ]
+    if: ${{ needs.prepare.outputs.ready == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The only write permission in this workflow: tag + pre-release + assets.
+    permissions:
+      contents: write
+    env:
+      REPO: ${{ github.repository }}
+      TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
+      CANARY_VERSION: ${{ needs.prepare.outputs.canary_version }}
+      BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Check out the publishing helpers
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
+
+      - name: Download both variant artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: canary-apk-*
+          path: artifacts
+
+      - name: Stage assets, write notes and update the rolling release
+        shell: bash
+        run: bash scripts/canary-publish.sh

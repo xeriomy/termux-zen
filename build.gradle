@@ -17,3 +17,20 @@ allprojects {
         maven { url "https://jitpack.io" }
     }
 }
+
+// Named entry points for CI and local verification. Using task paths rather than
+// ad-hoc command-line strings keeps the CI gate and a developer's `./gradlew`
+// invocation identical, and makes `./gradlew tasks --group verification` list
+// exactly what the project checks.
+tasks.register("verifyUnitTests") {
+    group = "verification"
+    description = "Run every JVM unit-test task (all modules, debug and release variants)."
+    dependsOn ":app:testDebugUnitTest",
+              ":app:testReleaseUnitTest",
+              ":termux-shared:testDebugUnitTest",
+              ":termux-shared:testReleaseUnitTest",
+              ":terminal-emulator:testDebugUnitTest",
+              ":terminal-emulator:testReleaseUnitTest",
+              ":terminal-view:testDebugUnitTest",
+              ":terminal-view:testReleaseUnitTest"
+}

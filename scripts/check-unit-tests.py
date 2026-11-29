@@ -3,7 +3,9 @@
 
 The whole :app suite is green on JDK 17, so this gate has no quarantine:
 every failure or error fails the job. The minimum test count guards against a
-suite selection change that silently stops running the plugin tests.
+suite selection change that silently stops running the plugin tests, and
+--expect-class pins the specific classes a gate is meant to cover (a count can
+still pass when the wrong tests ran).
 """
 
 import argparse
@@ -28,6 +30,18 @@ def parse_args():
         default=None,
         help="fail if fewer than this many tests were executed",
     )
+    parser.add_argument(
+        "--label",
+        default=None,
+        help="suite name printed in the summary (default: results directory name)",
+    )
+    parser.add_argument(
+        "--expect-class",
+        action="append",
+        default=[],
+        metavar="FQCN",
+        help="require at least one executed test from this class (repeatable)",
+    )
     return parser.parse_args()
 
 
@@ -47,6 +61,7 @@ def main():
 
     total = skipped = 0
     failures = []
+    classes = set()
 
     for path in files:
         try:
@@ -57,6 +72,7 @@ def main():
 
         for case in root.iter("testcase"):
             total += 1
+            classes.add(case.get("classname") or "")
             if case.find("skipped") is not None:
                 skipped += 1
             key = (case.get("classname") or "", case.get("name") or "")
@@ -64,7 +80,9 @@ def main():
                 for node in case.findall(kind):
                     failures.append((key, failure_message(node)))
 
-    print(f"### Unit test results: `{args.results}`\n")
+    label = args.label or os.path.basename(os.path.normpath(args.results))
+    print(f"### Unit test results: `{label}`\n")
+    print(f"- Source: `{args.results}`")
     print(f"- Tests run: {total}")
     print(f"- Skipped: {skipped}")
     print(f"- Failures/errors: {len(failures)}")
@@ -74,6 +92,13 @@ def main():
         for (classname, name), message in failures:
             print(f"  - `{classname}.{name}`")
             print(f"    > {message.splitlines()[0]}")
+
+    missing_classes = [name for name in args.expect_class if name not in classes]
+    if missing_classes:
+        print("\n::error title=Expected test class did not run::"
+              + ", ".join(f"`{name}`" for name in missing_classes)
+              + " produced no executed test cases.")
+        return 1
 
     if args.min_tests is not None and total - skipped < args.min_tests:
         print(

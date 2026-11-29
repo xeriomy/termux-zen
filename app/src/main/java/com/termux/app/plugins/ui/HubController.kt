@@ -24,7 +24,9 @@ data class InstalledPlugin(
     val record: PluginRecord,
     val manifest: PluginManifest?,
     val status: PluginRuntime.Status?,
-    val loadError: String?
+    val loadError: String?,
+    /** Reason from the signed catalog's revocation list, if this copy is revoked. */
+    val revokedReason: String? = null
 )
 
 data class BundledItem(
@@ -63,6 +65,9 @@ class HubController(private val activity: ComponentActivity) {
     var catalogState by mutableStateOf<CatalogState>(
         if (PluginManager.repositoryConfigured()) CatalogState.Loading else CatalogState.NotConfigured
     )
+    /** Last successfully fetched catalog, read on the plugin executor to label revoked copies. */
+    @Volatile
+    private var lastCatalog: PluginRepository.Catalog? = null
     var search by mutableStateOf("")
     var busy by mutableStateOf(false)
     var message by mutableStateOf<String?>(null)
@@ -88,6 +93,7 @@ class HubController(private val activity: ComponentActivity) {
             val store = PluginManager.getStore() ?: return@async emptyList()
             val records = (store.loadRegistry() as? PluginStore.RegistryLoad.Ok)?.records ?: emptyList()
             val statuses = PluginManager.getRuntime()?.getStatuses() ?: emptyMap()
+            val catalog = lastCatalog
             records.sortedBy { it.id }.map { record ->
                 var manifest: PluginManifest? = null
                 var error: String? = null
@@ -96,7 +102,10 @@ class HubController(private val activity: ComponentActivity) {
                 } catch (e: Exception) {
                     error = e.message
                 }
-                InstalledPlugin(record, manifest, statuses[record.id], error)
+                // Revocation is surfaced only; the record, its files and user settings stay.
+                val revokedReason = catalog?.revocationFor(record.id, record.version)
+                    ?.let { it.reason ?: "—" }
+                InstalledPlugin(record, manifest, statuses[record.id], error, revokedReason)
             }
         }, { result ->
             result.onSuccess { installed = it }
@@ -124,14 +133,22 @@ class HubController(private val activity: ComponentActivity) {
 
     fun refreshCatalog() {
         if (!PluginManager.repositoryConfigured()) {
+            lastCatalog = null
             catalogState = CatalogState.NotConfigured
             return
         }
         catalogState = CatalogState.Loading
         PluginManager.async({ PluginManager.newRepositoryClient().fetchCatalog() }, { result ->
             catalogState = result.fold(
-                onSuccess = { CatalogState.Loaded(it) },
-                onFailure = { CatalogState.Error(it.message ?: "Catalog fetch failed") }
+                onSuccess = { catalog ->
+                    lastCatalog = catalog
+                    refresh() // refresh revoked labels using the newly signed list
+                    CatalogState.Loaded(catalog)
+                },
+                onFailure = {
+                    if (lastCatalog != null) { lastCatalog = null; refresh() }
+                    CatalogState.Error(it.message ?: "Catalog fetch failed")
+                }
             )
         })
     }
