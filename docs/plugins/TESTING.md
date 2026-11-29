@@ -401,8 +401,8 @@ every branch push, PRs to `master`/`android-10`, and `workflow_dispatch`.
 - `apk`: both bootstrap variants are built by `scripts/build-apks.sh` (version-name and
   Semver 2.0.0 validation, `assembleDebug`, assertion of all five APK files, and a
   reproducible `*_sha256sums` manifest). Each variant is staged into `dist/<variant>`
-  with its APKs, manifest and `output-metadata.json`. Each of the ten APKs is uploaded
-  as its own artifact named `apk-<branch>-<short-sha>-<run-id>-<attempt>-<variant>-<abi>`.
+  with its APKs, manifest and `output-metadata.json`. Each variant is uploaded as one
+  artifact named `zen-apt-android-7` or `zen-apt-android-5`.
 - `lint`: `:app:lintDebug` in its own job, so a lint failure cannot suppress emulator
   evidence. Artifact: `lint-report`.
 - `emulator-smoke` (API 34 x86_64, KVM enabled via `sudo chmod 0666 /dev/kvm`): fresh
@@ -411,7 +411,7 @@ every branch push, PRs to `master`/`android-10`, and `workflow_dispatch`.
   Dev Terminal via the confirmation dialog → registry check → detail screen shows the merged
   header/Details/description card and contribution previews → Edit shows the generated
   **ALL-CAPS key labels** setting and **Reset to defaults** → force-stop/relaunch persistence.
-  It downloads only the uniquely named `apt-android-7` `x86_64` artifact. Evidence artifact:
+  It downloads only the `zen-apt-android-7` artifact. Evidence artifact:
   `emulator-smoke-evidence` (screenshots, UI dumps, registry, logcat).
 
 Both workflows use `concurrency` with `cancel-in-progress`, so a superseded push stops its

@@ -228,9 +228,14 @@ ui_tap_text "Get plugins" 3
 sleep 2
 ui_dump || die "could not dump the browse screen"
 ui_has "Bundled with Termux Zen" || die "bundled section is missing"
-ui_has "No repository is configured in this build. Bundled plugins and your own creations are always available." \
-    || die "remote catalog is unexpectedly configured"
-say "remote catalog is disabled in this build"
+# The build now pins the published signed catalog, so "not configured" is the
+# unexpected state. Loading, a fetch error, or a loaded repository name are all
+# valid here: the catalog is remote and the emulator's network can be flaky.
+if ui_has "No repository is configured in this build"; then
+    die "remote catalog is not configured in this build"
+fi
+ui_has "Repository" || die "repository section is missing"
+say "remote catalog is configured in this build"
 
 # The Compose cards are taller than the emulator viewport, so uiautomator only
 # reports the laid-out children. Scroll through the list and assert each card as
