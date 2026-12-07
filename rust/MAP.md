@@ -1,0 +1,23 @@
+# Map - terminal core to Rust
+
+Goal: the terminal emulation core of termux-zen runs in Rust behind JNI, byte-for-byte identical and
+not slower, with the Android app unchanged around it. Decisions: [DECISIONS.md](DECISIONS.md).
+Terms: [GLOSSARY.md](GLOSSARY.md).
+
+## Units
+
+| Unit | State | Crate | Notes |
+|---|---|---|---|
+| `terminal-emulator/src/main/java/com/termux/terminal/` | claimed by this session (2026-12-07), in progress | `rust/terminal-core` | First slice done: per-chunk segment plan, 146/146 JVM tests green, 1.30x escape-heavy / ~0.9x plain text. Next: cell writes in Rust. See HANDOFF.md |
+
+Session claims a unit in this table before starting; a claimed unit belongs to its session.
+
+## Open questions
+
+- None. The grilling frontier is empty (ADR-001 to ADR-009).
+
+## Out of scope
+
+- Android UI, Activities, Services, Compose screens, terminal View rendering and key handling.
+- The pty JNI code `terminal-emulator/src/main/jni/termux.c` (kept as is).
+- ABIs other than arm64-v8a (ADR-006).

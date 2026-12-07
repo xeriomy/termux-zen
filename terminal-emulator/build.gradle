@@ -54,9 +54,17 @@ android {
 }
 
 tasks.withType(Test) {
+    // The Rust terminal core is built by cargo into rust/terminal-core/target; unit tests load
+    // it from there. Missing library is fine: the emulator falls back to Java.
+    systemProperty 'java.library.path', "${rootProject.projectDir}/rust/terminal-core/target/debug"
     testLogging {
         events "started", "passed", "skipped", "failed"
     }
+}
+
+tasks.register('cargoBuildTerminalCore', Exec) {
+    workingDir "${rootProject.projectDir}/rust/terminal-core"
+    commandLine 'cargo', 'build'
 }
 
 dependencies {

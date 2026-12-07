@@ -686,8 +686,41 @@ public final class TerminalEmulator {
      * @param length the number of bytes in the array to process
      */
     public void append(byte[] buffer, int length) {
+        if (TerminalCore.enabled() &&
+            TerminalCore.nativeAppend(this, buffer, length, mEscapeState == ESC_NONE && mUtf8ToFollow == 0)) {
+            return;
+        }
         for (int i = 0; i < length; i++)
             processByte(buffer[i]);
+    }
+
+    /**
+     * Called from Rust with the whole chunk split into segments: a positive length is a run of
+     * printable ASCII to emit, a negative length is bytes for {@link #processByte}.
+     */
+    void applySegments(byte[] data, int[] segments) {
+        mScreen.doTerminalBitmapsGC(300000);
+        int pos = 0;
+        for (int segment : segments) {
+            if (segment > 0) {
+                int end = pos + segment;
+                long style = getStyle();
+                if (!TextStyle.isTerminalBitmap(style) && !mUseLineDrawingG0 && !mUseLineDrawingG1 && !mInsertMode) {
+                    pos += TerminalCore.nativeRunCells(this, data, pos, segment, style);
+                }
+                for (; pos < end; pos++)
+                    emitCodePoint(data[pos] & 0xff);
+            } else {
+                for (int end = pos - segment; pos < end; pos++)
+                    processByte(data[pos]);
+            }
+        }
+    }
+
+    /** Called from Rust when a run reaches a row that needs the general character path. */
+    void emitAsciiRunSlow(byte[] data, int offset, int length) {
+        for (int i = offset; i < offset + length; i++)
+            emitCodePoint(data[i] & 0xff);
     }
 
     private void processByte(byte byteToProcess) {
