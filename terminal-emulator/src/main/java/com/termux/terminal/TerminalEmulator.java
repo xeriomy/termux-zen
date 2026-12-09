@@ -741,6 +741,205 @@ public final class TerminalEmulator {
             emitCodePoint(data[i] & 0xff);
     }
 
+    //region Rust whole-string payload entries
+    //
+    // The Rust core consumes a complete OSC/DCS/APC sequence that starts and
+    // completes within one chunk and applies it through exactly one of the
+    // entries below, passing the payload bytes plus the terminator
+    // (`data[offset .. offset+length]`, i.e. everything after the `ESC ]` /
+    // `ESC P` / `ESC _` introducer). The caller guarantees the emulator is
+    // grounded with no pending UTF-8 character, so each entry's setup is
+    // exactly what the introducer's `doEsc` branch would have done after the
+    // `ESC` byte's `startEscapeSequence()`.
+    //
+    // Each entry replays its bytes through the same finishing code the
+    // per-codepoint handlers use, so the end state (grounded escape state,
+    // collected-arg buffer, fast-path/support flags) is the per-codepoint
+    // path's end state by construction. Payloads made only of code points
+    // the ordinary path collects verbatim are appended to
+    // `mTerminalControlArgs` in bulk; anything else (executed controls,
+    // UTF-8 assembly, overflow, fast-path sequences) is replayed through
+    // `processByte`, i.e. the handlers themselves, byte for byte.
+
+    /** Whether the ordinary string handlers collect this ASCII code point verbatim. */
+    private static boolean isCollectedStringAscii(int b) {
+        return (b >= 0x20 && b <= 0x7E) || b == 0x7F;
+    }
+
+    /**
+     * Apply one complete OSC payload plus its BEL or ST terminator.
+     * See the region note above for the caller contract.
+     */
+    void applyOscPayload(byte[] data, int offset, int length) {
+        startEscapeSequence();
+        clearTerminalControlArgs();
+        clearOscTypeVariables();
+        continueSequence(ESC_OSC);
+
+        int end = offset + length;
+        boolean belTerminator = length >= 1 && (data[end - 1] & 0xFF) == 7;
+        boolean stTerminator = length >= 2 && (data[end - 2] & 0xFF) == 27 && data[end - 1] == '\\';
+        if ((belTerminator || stTerminator) && isCleanOscPayload(data, offset, belTerminator ? end - 1 : end - 2)) {
+            int payloadEnd = belTerminator ? end - 1 : end - 2;
+            for (int i = offset; i < payloadEnd; i++)
+                mTerminalControlArgs.append((char) (data[i] & 0xFF));
+            // The per-codepoint path calls this after every collect while
+            // `mOscType == -1`; a single call over the collected args lands
+            // on the same value (and the same OSC 52 max-length enlargement).
+            setOscTypeVariables();
+            doOsc(belTerminator ? "\007" : "\033\\");
+            clearOscTypeVariables();
+            return;
+        }
+
+        for (int i = offset; i < end; i++)
+            processByte(data[i]);
+    }
+
+    /**
+     * Whether the payload bytes are exactly the code points `receiveOsc` /
+     * `receiveOscEsc` would collect, within the default args length (the
+     * per-codepoint overflow finish must not trigger), and not the guarded
+     * fast-path `1337;` prefix (Rust never sends those; replayed
+     * per-codepoint here if one arrives anyway).
+     */
+    private boolean isCleanOscPayload(byte[] data, int offset, int payloadEnd) {
+        int collected = 0;
+        for (int i = offset; i < payloadEnd; i++) {
+            int b = data[i] & 0xFF;
+            if (b == 27) {
+                // Stray ESC: Java collects the ESC and the following char.
+                // (`ESC \` would be the ST terminator, never payload.)
+                if (i + 1 >= payloadEnd || !isCollectedStringAscii(data[i + 1] & 0xFF)
+                    || data[i + 1] == '\\') return false;
+                collected += 2;
+                i++;
+            } else if (isCollectedStringAscii(b)) {
+                collected++;
+            } else {
+                return false;
+            }
+            if (collected > TERMINAL_CONTROL_ARGS__DEFAULT_MAX_LENGTH) return false;
+        }
+        return !(payloadEnd - offset >= 5
+            && data[offset] == '1' && data[offset + 1] == '3' && data[offset + 2] == '3'
+            && data[offset + 3] == '7' && data[offset + 4] == ';');
+    }
+
+    /**
+     * Apply one complete DCS payload plus its ST terminator.
+     * See the region note above for the caller contract.
+     */
+    void applyDcsPayload(byte[] data, int offset, int length) {
+        startEscapeSequence();
+        clearTerminalControlArgs();
+        clearDcsTypeVariables();
+        continueSequence(ESC_DCS);
+
+        int end = offset + length;
+        boolean stTerminator = length >= 2 && (data[end - 2] & 0xFF) == 27 && data[end - 1] == '\\';
+        if (stTerminator && isCleanDcsPayload(data, offset, end - 2)) {
+            for (int i = offset; i < end - 2; i++) {
+                int b = data[i] & 0xFF;
+                // In DCS a stray ESC only sets the pending flag and is not
+                // collected; the following char is the collected one.
+                if (b == 27) i++;
+                mTerminalControlArgs.append((char) (data[i] & 0xFF));
+            }
+            // Replay the ST through `doDcs` itself: its terminator branch
+            // handles `$q`/`+q`, then clears the args buffer and the DCS
+            // type variables and finishes the sequence, exactly as the
+            // per-codepoint path does.
+            ESC_DCS__ESC = true;
+            doDcs('\\');
+            return;
+        }
+
+        for (int i = offset; i < end; i++)
+            processByte(data[i]);
+    }
+
+    /**
+     * Whether the payload bytes are exactly the code points `doDcs` would
+     * collect (stray ESCs dropped), within the default args length, and no
+     * sixel setup is triggered on the way (a `q` reached while only
+     * digits/`;` were collected so far replays per-codepoint, where
+     * `startIfSixelDcs` can engage the sixel fast path).
+     */
+    private boolean isCleanDcsPayload(byte[] data, int offset, int payloadEnd) {
+        int collected = 0;
+        boolean sixelCheck = true;
+        for (int i = offset; i < payloadEnd; i++) {
+            int c = data[i] & 0xFF;
+            if (c == 27) {
+                if (i + 1 >= payloadEnd) return false;
+                c = data[i + 1] & 0xFF;
+                // (`ESC \` would be the ST terminator, never payload.)
+                if (c == '\\') return false;
+                i++;
+            }
+            if (!isCollectedStringAscii(c)) return false;
+            if (++collected > TERMINAL_CONTROL_ARGS__DEFAULT_MAX_LENGTH) return false;
+            if (sixelCheck) {
+                if (c == 'q') return false;
+                if (c != ';' && (c < '0' || c > '9')) sixelCheck = false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Apply one complete APC payload plus its ST terminator.
+     * See the region note above for the caller contract.
+     */
+    void applyApcPayload(byte[] data, int offset, int length) {
+        startEscapeSequence();
+        clearTerminalControlArgs();
+        continueSequence(ESC_APC);
+
+        int end = offset + length;
+        boolean stTerminator = length >= 2 && (data[end - 2] & 0xFF) == 27 && data[end - 1] == '\\';
+        if (stTerminator && isCleanApcPayload(data, offset, end - 2)) {
+            for (int i = offset; i < end - 2; i++)
+                mTerminalControlArgs.append((char) (data[i] & 0xFF));
+            // Mirror the per-codepoint caller of `receiveApcEsc`: the ST
+            // branch does nothing there (no collected-arg clear, no type
+            // variables), and the caller grounds the state because
+            // `mContinueSequence` stays false.
+            mEscapeState = ESC_APC__ESC;
+            mContinueSequence = false;
+            receiveApcEsc('\\');
+            if (!mContinueSequence) mEscapeState = ESC_NONE;
+            return;
+        }
+
+        for (int i = offset; i < end; i++)
+            processByte(data[i]);
+    }
+
+    /**
+     * Whether the payload bytes are exactly the code points `receiveApc` /
+     * `receiveApcEsc` would collect (in APC every ASCII byte is collected,
+     * including controls and stray ESC pairs), within the default args
+     * length. Non-ASCII bytes replay per-codepoint for UTF-8 assembly.
+     */
+    private boolean isCleanApcPayload(byte[] data, int offset, int payloadEnd) {
+        if (payloadEnd - offset > TERMINAL_CONTROL_ARGS__DEFAULT_MAX_LENGTH) return false;
+        for (int i = offset; i < payloadEnd; i++) {
+            int b = data[i] & 0xFF;
+            if (b >= 0x80) return false;
+            if (b == 27) {
+                if (i + 1 >= payloadEnd) return false;
+                // (`ESC \` would be the ST terminator, never payload.)
+                if (data[i + 1] == '\\') return false;
+                i++;
+            }
+        }
+        return true;
+    }
+
+    //endregion
+
     private void processByte(byte byteToProcess) {
         if (mUtf8ToFollow > 0) {
             if ((byteToProcess & 0b11000000) == 0b10000000) {

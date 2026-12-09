@@ -17,7 +17,10 @@
 //! scrolling only, which `nativeRunCells` reproduces inline (see ADR-011) and otherwise hands to
 //! Java's `processCodePoint`. Every other byte still goes through Java's `processByte`, except
 //! completed in-chunk CSI cursor/erase/SGR sequences, which `apply_csi` reproduces in Rust
-//! exactly (writing the same Java fields `doCsi` would) when Java is grounded at their start.
+//! exactly (writing the same Java fields `doCsi` would) when Java is grounded at their start,
+//! and completed in-chunk OSC/DCS/APC string sequences, which are applied through one Java
+//! payload entry per sequence when unguarded and Java is grounded at their ESC. Guarded
+//! (OSC `1337;`, sixel DCS) and started-before/spanning strings keep the delegation above.
 
 mod parser;
 
@@ -528,10 +531,13 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
     // start; everything else delegates byte-exact through applySegments.
     let segments = scan_segments(&data, java_state, utf8_to_follow, dcs_esc_pending);
     let candidates = find_csi_candidates(&data, java_state, utf8_to_follow, dcs_esc_pending);
+    let string_candidates =
+        find_string_candidates(&data, java_state, utf8_to_follow, dcs_esc_pending);
 
     let mut st = RunState::default();
     let mut pos = 0usize;
     let mut cand_idx = 0usize;
+    let mut scnd_idx = 0usize;
     // Until the first segment is applied or delegated, a pre-call delegation
     // failure can still fall back to Java's byte loop for the whole chunk
     // (return 0); a call failure never may (see delegate_fail_action).
@@ -559,9 +565,74 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
             while cand_idx < candidates.len() && candidates[cand_idx].end <= cur {
                 cand_idx += 1;
             }
+            while scnd_idx < string_candidates.len() && string_candidates[scnd_idx].end <= cur {
+                scnd_idx += 1;
+            }
             let cand = candidates
                 .get(cand_idx)
                 .filter(|c| c.start >= cur && c.end <= seg_end);
+            let scnd = string_candidates
+                .get(scnd_idx)
+                .filter(|c| c.start >= cur && c.end <= seg_end)
+                .copied();
+            // CSI and string candidates never overlap (one parser walk each,
+            // anchored at the same ESCs); take the earlier one. A string
+            // candidate is batch-applied only when unguarded and Java is
+            // grounded at its start — guarded (OSC 1337; / sixel / spanning
+            // a guard) and started-before sequences keep Task 2 delegation.
+            let use_string = match (cand, scnd) {
+                (Some(c), Some(s)) => s.start < c.start,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if use_string {
+                let sc = scnd.expect("use_string implies a string candidate");
+                if sc.start > cur {
+                    let n = (sc.start - cur) as i32;
+                    if let Err(fail) =
+                        apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..sc.start], -n)
+                    {
+                        return delegate_fail_return(&mut env, fail, started);
+                    }
+                    started = true;
+                    invalidate_csi_state(&mut st);
+                    cur = sc.start;
+                    continue;
+                }
+                let grounded = !sc.guarded
+                    && get_i(&mut env, &emulator, ids.escape_state)
+                        .map(|s| s == 0)
+                        .unwrap_or(false)
+                    && get_b(&mut env, &emulator, ids.utf8_to_follow)
+                        .map(|u| u == 0)
+                        .unwrap_or(false);
+                let applied = grounded
+                    && match apply_string_sequence(
+                        &mut env,
+                        &emulator,
+                        &ids,
+                        sc.kind,
+                        &data[sc.payload_start..sc.end],
+                    ) {
+                        Ok(a) => a,
+                        Err(fail) => return delegate_fail_return(&mut env, fail, started),
+                    };
+                if applied {
+                    started = true;
+                } else {
+                    let n = (sc.end - cur) as i32;
+                    if let Err(fail) =
+                        apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..sc.end], -n)
+                    {
+                        return delegate_fail_return(&mut env, fail, started);
+                    }
+                    started = true;
+                }
+                invalidate_csi_state(&mut st);
+                cur = sc.end;
+                scnd_idx += 1;
+                continue;
+            }
             let Some(cand) = cand else {
                 let n = (seg_end - cur) as i32;
                 if let Err(fail) =
@@ -709,6 +780,11 @@ struct Ids {
     slow: JMethodID,
     block_set: JMethodID,
     clear_transcript: JMethodID,
+    /// Whole-string payload entries. Optional: a missing entry only makes
+    /// `apply_string_sequence` delegate that sequence, never the whole chunk.
+    osc_payload: Option<JMethodID>,
+    dcs_payload: Option<JMethodID>,
+    apc_payload: Option<JMethodID>,
 }
 
 /// `DECSET_BIT_AUTOWRAP` in TerminalEmulator (`1 << 3`): pending-wrap behaviour is on.
@@ -808,6 +884,27 @@ fn init_ids(env: &mut JNIEnv) -> Option<Ids> {
         clear_transcript: env
             .get_method_id(&screen_class, "clearTranscript", "()V")
             .ok()?,
+        osc_payload: match env.get_method_id(&emu_class, "applyOscPayload", "([BII)V") {
+            Ok(id) => Some(id),
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        },
+        dcs_payload: match env.get_method_id(&emu_class, "applyDcsPayload", "([BII)V") {
+            Ok(id) => Some(id),
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        },
+        apc_payload: match env.get_method_id(&emu_class, "applyApcPayload", "([BII)V") {
+            Ok(id) => Some(id),
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        },
     };
     let _ = IDS.set(found);
     IDS.get().copied()
@@ -1306,6 +1403,278 @@ fn find_csi_candidates(
         }
     }
     out
+}
+
+/// Which string sequence a [`StringCandidate`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringKind {
+    Osc,
+    Dcs,
+    Apc,
+}
+
+/// One completed OSC/DCS/APC string sequence found inside the chunk by the
+/// parser walk: byte range `[start, end)` from the anchoring ESC through the
+/// terminator, `payload_start` just after the two-byte introducer, and
+/// whether the sequence is guarded (OSC `1337;`, sixel DCS, or spanned by a
+/// guard active at its anchor). Guarded candidates are located so dispatch
+/// can delegate them whole with the guard state visible; only unguarded
+/// candidates may be batch-applied through the Java payload entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StringCandidate {
+    start: usize,
+    end: usize,
+    payload_start: usize,
+    kind: StringKind,
+    guarded: bool,
+}
+
+/// Finds completed string sequences that start and complete within this
+/// chunk, by walking the chunk with an `EscapeParser` synced exactly like
+/// `scan_segments`, including its guard trackers (OSC `1337;` prefix and
+/// sixel setup detection fed only collected code points). A sequence
+/// already open at chunk entry never becomes a candidate (chunk rule: it
+/// delegates whole), and an ESC restart inside a sequence re-anchors the
+/// candidate at the new ESC.
+#[allow(clippy::too_many_lines)]
+fn find_string_candidates(
+    data: &[u8],
+    java_state: u8,
+    utf8_to_follow: u8,
+    dcs_esc_pending: bool,
+) -> Vec<StringCandidate> {
+    let mut parser = parser::EscapeParser::new();
+    let synced = if java_state == parser::ESC_DCS && dcs_esc_pending {
+        parser::DCS_ESC_PENDING
+    } else {
+        java_state
+    };
+    parser.sync(synced, utf8_to_follow);
+
+    let mut guard = match synced {
+        parser::ESC_OSC => Guard::Osc { esc_pending: false },
+        parser::ESC_OSC__ESC => Guard::Osc { esc_pending: true },
+        parser::ESC_DCS => Guard::Dcs { esc_pending: false },
+        parser::DCS_ESC_PENDING => Guard::Dcs { esc_pending: true },
+        _ => Guard::None,
+    };
+    let mut osc_prefix: Option<usize> = None;
+    let mut sixel: Option<SixelTracker> = None;
+    let mut utf8 = Utf8Mirror::new(utf8_to_follow);
+
+    let mut seq_start: Option<usize> = None;
+    let mut kind: Option<StringKind> = None;
+    let mut payload_start = 0usize;
+    let mut guarded = false;
+    let mut out: Vec<StringCandidate> = Vec::new();
+
+    for (i, &b) in data.iter().enumerate() {
+        // Stepped for every byte (guarded or not) so it stays in sync with
+        // the parser; only consumed by guard detection on the unguarded path
+        // (mirrors `scan_segments`).
+        let dispatched = utf8.step(b);
+        let prev_state = parser.state;
+        let feed = parser.feed(b);
+
+        if b == 0x1B && parser.state == parser::ESC {
+            // Fresh escape (from ground, or an ESC restart of the previous
+            // sequence): re-anchor. A guard active at the anchor spans this
+            // candidate, so it starts out guarded.
+            seq_start = Some(i);
+            kind = None;
+            guarded = guard != Guard::None;
+            osc_prefix = None;
+            sixel = None;
+        } else if prev_state == parser::ESC {
+            match parser.state {
+                parser::ESC_OSC => osc_prefix = Some(0),
+                parser::ESC_DCS => sixel = Some(SixelTracker::new()),
+                _ => {}
+            }
+            // Only an introducer immediately after the anchoring ESC can be
+            // batch-applied: executed controls between ESC and `]`/`P`/`_`
+            // (LF, BS, ...) have side effects the payload entry never sees,
+            // so those candidates delegate instead.
+            if seq_start.map(|s| i == s + 1).unwrap_or(false) && kind.is_none() {
+                kind = match parser.state {
+                    parser::ESC_OSC => Some(StringKind::Osc),
+                    parser::ESC_DCS => Some(StringKind::Dcs),
+                    parser::ESC_APC => Some(StringKind::Apc),
+                    _ => None,
+                };
+                if kind.is_some() {
+                    payload_start = i + 1;
+                }
+            }
+        }
+
+        if guard != Guard::None {
+            if seq_start.is_some() {
+                guarded = true;
+            }
+            guard = guard_after_byte(guard, b);
+            if guard == Guard::None {
+                osc_prefix = None;
+                sixel = None;
+            }
+        } else {
+            // Guard detection, fed only codepoints Java actually collects
+            // (mirrors `scan_segments` exactly).
+            if let Some(matched) = osc_prefix {
+                let collected: Option<Dispatch> = match prev_state {
+                    parser::ESC_OSC => match dispatched {
+                        Dispatch::Ascii(c) if !is_intercepted_cp(c) => Some(Dispatch::Ascii(c)),
+                        Dispatch::Generic => Some(Dispatch::Generic),
+                        _ => None,
+                    },
+                    parser::ESC_OSC__ESC => match dispatched {
+                        Dispatch::Ascii(c) if c != b'\\' && !is_intercepted_cp(c) => {
+                            Some(Dispatch::Ascii(c))
+                        }
+                        Dispatch::Generic => Some(Dispatch::Generic),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(c) = collected {
+                    let cancel = prev_state == parser::ESC_OSC__ESC
+                        || match c {
+                            Dispatch::Ascii(c) => c != OSC_FAST_PREFIX[matched],
+                            Dispatch::Generic | Dispatch::None => true,
+                        };
+                    if cancel {
+                        osc_prefix = None;
+                    } else {
+                        let matched = matched + 1;
+                        if matched == OSC_FAST_PREFIX.len() {
+                            guard = Guard::Osc { esc_pending: false };
+                            osc_prefix = None;
+                            sixel = None;
+                            if seq_start.is_some() {
+                                guarded = true;
+                            }
+                        } else {
+                            osc_prefix = Some(matched);
+                        }
+                    }
+                }
+            }
+
+            if let Some(tracker) = sixel.as_mut() {
+                let collected: Option<u8> =
+                    if prev_state != parser::ESC_DCS && prev_state != parser::DCS_ESC_PENDING {
+                        None
+                    } else {
+                        match dispatched {
+                            Dispatch::Ascii(c) if !is_intercepted_cp(c) => {
+                                if prev_state == parser::DCS_ESC_PENDING && c == b'\\' {
+                                    None
+                                } else {
+                                    Some(c)
+                                }
+                            }
+                            Dispatch::Generic => Some(0x80),
+                            Dispatch::None | Dispatch::Ascii(_) => None,
+                        }
+                    };
+                if let Some(pb) = collected {
+                    if tracker.feed(pb) {
+                        guard = Guard::Dcs { esc_pending: false };
+                    }
+                }
+                if guard != Guard::None {
+                    osc_prefix = None;
+                    sixel = None;
+                    if seq_start.is_some() {
+                        guarded = true;
+                    }
+                }
+            }
+        }
+
+        match feed {
+            parser::Feed::SequenceComplete => {
+                if let (Some(start), Some(k)) = (seq_start, kind) {
+                    out.push(StringCandidate {
+                        start,
+                        end: i + 1,
+                        payload_start,
+                        kind: k,
+                        guarded,
+                    });
+                }
+                seq_start = None;
+                kind = None;
+                guarded = false;
+                osc_prefix = None;
+                sixel = None;
+            }
+            parser::Feed::SequenceAborted => {
+                seq_start = None;
+                kind = None;
+                guarded = false;
+                osc_prefix = None;
+                sixel = None;
+            }
+            _ => {}
+        }
+        // ESC from ESC_OSC__ESC restarts the escape in Java: any OSC prefix
+        // tracking ends with it (the re-anchor above already reset state;
+        // this mirrors `scan_segments` for the unanchored path).
+        if prev_state == parser::ESC_OSC__ESC && b == 0x1B {
+            osc_prefix = None;
+        }
+    }
+    out
+}
+
+/// Applies one completed, unguarded, in-chunk string sequence (payload bytes
+/// plus terminator, `ESC ]`/`ESC P`/`ESC _` already consumed by the scanner)
+/// through its single Java payload entry. `Ok(true)` = applied; `Ok(false)`
+/// = the entry is unavailable, so the caller delegates the range whole and
+/// resyncs. Failure kinds follow [`CopyFail`]: `PreCall` (allocation /
+/// set-region before Java ran) may fall back only if nothing was applied;
+/// `CallFailed` (Java may be part-way through the entry) must never replay.
+fn apply_string_sequence(
+    env: &mut JNIEnv,
+    emu: &JObject,
+    ids: &Ids,
+    kind: StringKind,
+    bytes: &[u8],
+) -> Result<bool, CopyFail> {
+    let method = match kind {
+        StringKind::Osc => ids.osc_payload,
+        StringKind::Dcs => ids.dcs_payload,
+        StringKind::Apc => ids.apc_payload,
+    };
+    let Some(method) = method else {
+        return Ok(false);
+    };
+    let Ok(arr) = env.new_byte_array(bytes.len() as i32) else {
+        return Err(CopyFail::PreCall);
+    };
+    let jbytes: Vec<i8> = bytes.iter().map(|b| *b as i8).collect();
+    if env.set_byte_array_region(&arr, 0, &jbytes).is_err() {
+        let _ = env.delete_local_ref(arr);
+        return Err(CopyFail::PreCall);
+    }
+    // SAFETY: the payload methods are applyOscPayload/applyDcsPayload/
+    // applyApcPayload(byte[], int, int) of this class, and the arguments
+    // match (offset 0, length = the copied payload+terminator length).
+    let r = unsafe {
+        env.call_method_unchecked(
+            emu,
+            method,
+            ReturnType::Primitive(Primitive::Void),
+            &[
+                JValue::Object(&arr).as_jni(),
+                JValue::Int(0).as_jni(),
+                JValue::Int(bytes.len() as i32).as_jni(),
+            ],
+        )
+    };
+    let _ = env.delete_local_ref(arr);
+    r.map(|_| true).map_err(|_| CopyFail::CallFailed)
 }
 
 /// How delegating one byte range through `applySegments` failed. The two
@@ -2470,5 +2839,107 @@ mod tests {
         let cands = find_csi_candidates(b"\x1b[?25h", parser::ESC_NONE, 0, false);
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].op, None);
+    }
+
+    // --- Completed in-chunk string sequences (Task 4) ---
+    // These tests pin the batch decision surface: only a string sequence
+    // anchored at an in-chunk ESC, completed by its terminator in this chunk,
+    // and not guarded (OSC 1337; / sixel DCS / started-before) may be applied
+    // through the one-entry-per-sequence Java payload entries. Everything
+    // else must delegate.
+
+    fn string_candidates_of(data: &[u8]) -> Vec<StringCandidate> {
+        find_string_candidates(data, parser::ESC_NONE, 0, false)
+    }
+
+    #[test]
+    fn string_sequence_osc_bel_and_st_candidates() {
+        // BEL-terminated OSC completed in-chunk: unguarded batch candidate,
+        // payload slice is everything after `ESC ]` through the BEL.
+        let data = b"a\x1b]0;title\x07X";
+        let cands = string_candidates_of(data);
+        assert_eq!(cands.len(), 1);
+        let c = cands[0];
+        assert_eq!(c.kind, StringKind::Osc);
+        assert_eq!((c.start, c.end, c.payload_start), (1, 11, 3));
+        assert!(!c.guarded, "ordinary OSC must be batch-eligible");
+        assert_eq!(&data[c.payload_start..c.end], b"0;title\x07");
+        // ST-terminated OSC.
+        let cands = string_candidates_of(b"\x1b]0;t\x1b\\X");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].kind, StringKind::Osc);
+        assert_eq!((cands[0].start, cands[0].end), (0, 7));
+        assert!(!cands[0].guarded);
+        // A stray ESC inside OSC is payload (ESC + char both collected by
+        // Java); the sequence still completes at the BEL.
+        let cands = string_candidates_of(b"\x1b]0;a\x1bZb\x07");
+        assert_eq!(cands.len(), 1);
+        assert_eq!((cands[0].start, cands[0].end), (0, 9));
+        assert!(!cands[0].guarded);
+    }
+
+    #[test]
+    fn string_sequence_dcs_and_apc_candidates() {
+        let cands = string_candidates_of(b"\x1bP+qCo\x1b\\X");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].kind, StringKind::Dcs);
+        assert_eq!(
+            (cands[0].start, cands[0].end, cands[0].payload_start),
+            (0, 8, 2)
+        );
+        assert!(!cands[0].guarded);
+        let cands = string_candidates_of(b"h\x1b_Gi=1\x1b\\X");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].kind, StringKind::Apc);
+        assert_eq!((cands[0].start, cands[0].end), (1, 9));
+        assert!(!cands[0].guarded);
+    }
+
+    #[test]
+    fn string_sequence_guards_are_flagged_not_batched() {
+        // OSC 1337; activates Java's fast OSC path: the candidate is located
+        // but flagged guarded, so dispatch must delegate it whole (Task 2).
+        let cands = string_candidates_of(b"\x1b]1337;File=x:y\x07Z");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].kind, StringKind::Osc);
+        assert!(cands[0].guarded, "OSC 1337; must never be batch-applied");
+        // Sixel DCS (`q` or `P1;P2;P3;q` setup) likewise.
+        let cands = string_candidates_of(b"\x1bPq~\x1b\\Z");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].kind, StringKind::Dcs);
+        assert!(cands[0].guarded, "sixel DCS must never be batch-applied");
+        let cands = string_candidates_of(b"\x1bP1;2q~\x1b\\Z");
+        assert_eq!(cands.len(), 1);
+        assert!(cands[0].guarded);
+        // A non-sixel `q` (clearing char first) stays batch-eligible.
+        let cands = string_candidates_of(b"\x1bP$q~\x1b\\Z");
+        assert_eq!(cands.len(), 1);
+        assert!(!cands[0].guarded);
+    }
+
+    #[test]
+    fn string_sequence_excludes_started_before_spanning_and_aborted() {
+        // Started before this chunk (parser synced mid-string): chunk rule,
+        // never a batch candidate — Task 2 delegation owns the remainder.
+        assert!(find_string_candidates(b"0;t\x07", parser::ESC_OSC, 0, false).is_empty());
+        assert!(find_string_candidates(b"q\x1b\\", parser::ESC_DCS, 0, false).is_empty());
+        assert!(find_string_candidates(b"x\x1b\\", parser::ESC_APC, 0, false).is_empty());
+        // Synced in plain ESC with the introducer in this chunk: the ESC
+        // anchor is not in this chunk, so still not eligible.
+        assert!(find_string_candidates(b"]0;t\x07", parser::ESC, 0, false).is_empty());
+        // Spanning: incomplete within this chunk.
+        assert!(string_candidates_of(b"\x1b]0;t").is_empty());
+        assert!(string_candidates_of(b"\x1bP+qCo\x1b").is_empty());
+        // Aborted by CAN in the ordinary path: not a completed sequence.
+        assert!(string_candidates_of(b"\x1b]0\x18").is_empty());
+        // ESC restart re-anchors: only the restarted OSC is a candidate.
+        let cands = string_candidates_of(b"\x1b]0;x\x1b\x1b]1;y\x07");
+        assert_eq!(cands.len(), 1);
+        assert_eq!((cands[0].start, cands[0].end), (6, 12));
+        assert!(!cands[0].guarded);
+        // Executed controls between ESC and the introducer (LF here) run in
+        // Java per-codepoint, so the sequence delegates instead of batching.
+        assert!(string_candidates_of(b"\x1b\n]0;t\x07").is_empty());
+        assert!(string_candidates_of(b"\x1b\xc2\x80]0;t\x07").is_empty());
     }
 }

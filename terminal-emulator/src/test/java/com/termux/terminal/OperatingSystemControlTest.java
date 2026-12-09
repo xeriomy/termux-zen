@@ -2,6 +2,7 @@ package com.termux.terminal;
 
 import android.util.Base64;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
@@ -135,6 +136,44 @@ public class OperatingSystemControlTest extends TerminalTestCase {
 		assertIndexColorsMatch(expectedColors);
 		enterString("\033]104\007"); // Reset all colors.
 		assertIndexColorsMatch(TerminalColors.COLOR_SCHEME.mDefaultColors);
+	}
+
+	public void testOscPayloadEntryBelAndSt() throws Exception {
+		// The Rust batch path applies a complete OSC payload+terminator through
+		// applyOscPayload in one call. It must land in exactly the state the
+		// per-codepoint path reaches after the terminator (title set, grounded),
+		// for both the BEL and ST terminator forms.
+		for (String terminator : new String[] {"\007", "\033\\"}) {
+			withTerminalSized(10, 10);
+			mOutput.titleChanges.clear();
+			byte[] payload = ("0;Hello, entry\007".replace("\007", terminator)).getBytes(StandardCharsets.UTF_8);
+			// Exercise the offset window: bytes outside it must be ignored.
+			byte[] padded = new byte[payload.length + 3];
+			System.arraycopy(payload, 0, padded, 2, payload.length);
+			mTerminal.applyOscPayload(padded, 2, payload.length);
+			assertEquals("Hello, entry", mTerminal.getTitle());
+			assertEquals(1, mOutput.titleChanges.size());
+			assertEquals(new ChangedTitle(null, "Hello, entry"), mOutput.titleChanges.get(0));
+			// Grounded after the entry: ordinary text prints again.
+			enterString("X").assertLineIs(0, "X         ");
+		}
+	}
+
+	public void testOscTitleSplitAcrossChunksBelAndSt() throws Exception {
+		// Split delivery across append() chunks at every position (including
+		// both terminator positions) must equal the unsplit result.
+		for (String stream : new String[] {"\033]0;SplitTitle\007", "\033]0;SplitTitle\033\\"}) {
+			byte[] bytes = stream.getBytes(StandardCharsets.UTF_8);
+			for (int split = 0; split <= bytes.length; split++) {
+				withTerminalSized(10, 10);
+				mOutput.titleChanges.clear();
+				enterString(new String(bytes, 0, split, StandardCharsets.UTF_8));
+				enterString(new String(bytes, split, bytes.length - split, StandardCharsets.UTF_8));
+				assertEquals("split=" + split + " stream=" + stream, "SplitTitle", mTerminal.getTitle());
+				assertEquals("split=" + split, 1, mOutput.titleChanges.size());
+				enterString("X").assertLineIs(0, "X         ");
+			}
+		}
 	}
 
 	public void disabledTestSetClipboard() {

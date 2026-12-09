@@ -1,6 +1,41 @@
 package com.termux.terminal;
 
+import java.nio.charset.StandardCharsets;
+
 public class ApcTest extends TerminalTestCase {
+
+    public void testApcPayloadEntryConsumed() {
+        // One whole-sequence entry call (payload + ST) must be consumed
+        // silently, exactly like the per-codepoint path, and stay grounded.
+        withTerminalSized(12, 2);
+        byte[] payload = "Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\033\\".getBytes(StandardCharsets.UTF_8);
+        byte[] padded = new byte[payload.length + 2];
+        System.arraycopy(payload, 0, padded, 1, payload.length);
+        mTerminal.applyApcPayload(padded, 1, payload.length);
+        assertLinesAre("            ", "            ");
+        enterString("X").assertLineIs(0, "X           ");
+
+        // Stray ESC pairs inside the payload are payload, not terminators.
+        withTerminalSized(12, 2);
+        byte[] stray = "some\023\033_\\apc#end\033\\".getBytes(StandardCharsets.UTF_8);
+        mTerminal.applyApcPayload(stray, 0, stray.length);
+        assertLinesAre("            ", "            ");
+        enterString("Y").assertLineIs(0, "Y           ");
+    }
+
+    public void testApcSplitMidStringEqualsUnsplit() {
+        // Split delivery across append() chunks at every position (mid-string
+        // and between the ST bytes) must equal the unsplit result.
+        String stream = "hello \033_some\023\033_\\apc#end\033\\ world";
+        byte[] bytes = stream.getBytes(StandardCharsets.UTF_8);
+        for (int split = 0; split <= bytes.length; split++) {
+            withTerminalSized(12, 2);
+            enterString(new String(bytes, 0, split, StandardCharsets.UTF_8));
+            enterString(new String(bytes, split, bytes.length - split, StandardCharsets.UTF_8));
+            assertLinesAre("hello  world", "            ");
+        }
+    }
+
 
     public void testApcConsumed() {
         // At time of writing this is part of what yazi sends for probing for kitty graphics protocol support:
