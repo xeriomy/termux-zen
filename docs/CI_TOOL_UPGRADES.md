@@ -37,16 +37,6 @@ commit.
 The `Automatic Dependency Submission` workflow was removed in the later cleanup,
 so `gradle/actions/dependency-submission` is no longer used by any workflow.
 
-### Canary trust gate and checkout v7
-
-`canary.yml` previously checked out `workflow_run.head_sha` **before** its trust
-gate. Checkout v7 would refuse that ref for a fork pull request and fail the job
-before the gate could skip it. The gate now runs **first**; checkout and version
-resolution are `if: steps.gate.outputs.ready == 'true'`. The gate itself is
-unchanged: still `push` to this repository only, still requires both `Build` and
-`Unit tests` to be green for the exact SHA, still skips an already-current
-release. No untrusted ref is fetched, and `allow-unsafe-pr-checkout` is never set.
-
 ## Staged plan — each stage is its own PR, with all gates green before the next
 
 **Stage 0 — done in this push.** Actions, catalog wiring, the dev-build workflow,

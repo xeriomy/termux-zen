@@ -4,10 +4,10 @@ name: Build
 # the former Dev build workflow: scripts/build-apks.sh builds, validates and
 # checksums the five APKs for each bootstrap variant. The apt-android-7 APKs are
 # uploaded as five short-lived artifacts named `zen-<abi>`; apt-android-5 is
-# still built (canary needs both variants) but has no CI artifact.
+# still built and validated but has no CI artifact.
 #
-# Lint and the emulator smoke test stay here because Canary release gates on a
-# green `Build` workflow. Nothing in this workflow publishes a release, moves a
+# Lint and the emulator smoke test stay here as part of this `Build` workflow.
+# Nothing in this workflow publishes a release, moves a
 # tag or mutates any other GitHub state.
 on:
   push:
