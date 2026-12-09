@@ -14,6 +14,8 @@
 //! scrolling only, which `nativeRunCells` reproduces inline (see ADR-011) and otherwise hands to
 //! Java's `processCodePoint`. Every other byte still goes through Java's `processByte`.
 
+mod parser;
+
 use jni::objects::{
     JByteArray, JCharArray, JClass, JFieldID, JLongArray, JMethodID, JObject, JObjectArray, JValue,
 };
