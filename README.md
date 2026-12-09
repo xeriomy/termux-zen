@@ -83,8 +83,7 @@ and `.github/workflows/debug_build.yml` builds both APK variants with SHA-256 ma
 runs lint and an emulator smoke job. The `apt-android-7` APKs are uploaded as short-lived
 `zen-<abi>` artifacts on every branch push. See
 [`docs/plugins/TESTING.md`](docs/plugins/TESTING.md). For a short map of every workflow and
-build script — including the rolling `Canary release` — see
-[`docs/CI_WORKFLOWS.md`](docs/CI_WORKFLOWS.md).
+build script, see [`docs/CI_WORKFLOWS.md`](docs/CI_WORKFLOWS.md).
 ##
 
 
@@ -119,15 +118,13 @@ Only a universal APK is released, which will work on all supported architectures
 
 ### GitHub
 
-Termux application can be obtained on `GitHub` from the rolling [canary pre-release](https://github.com/xeriomy/termux-zen/releases/tag/canary) or from [`GitHub Build Action`](https://github.com/xeriomy/termux-zen/actions/workflows/debug_build.yml) workflows. **For android `>= 7`, only install `apt-android-7` variants. For android `5` and `6`, only install `apt-android-5` variants.**
+Termux application can be obtained on `GitHub` from the [`GitHub Build Action`](https://github.com/xeriomy/termux-zen/actions/workflows/debug_build.yml) workflows. **For android `>= 7`, only install `apt-android-7` variants. For android `5` and `6`, only install `apt-android-5` variants.**
 
-This fork does not publish versioned `GitHub Releases` with APK assets; canary is refreshed from `master` after CI passes, and the build artifacts below are available for every branch.
+This fork does not publish versioned `GitHub Releases` with APK assets; the build artifacts below are available for every branch.
 
 The APKs for `GitHub Build` action workflows will be listed under `Artifacts` section of a workflow run. These are created for each commit/push done to the repository and can be used by users who don't want to wait for releases and want to try out the latest features immediately or want to test their pull requests. Note that for action workflows, you need to be [**logged into a `GitHub` account**](https://github.com/login) for the `Artifacts` links to be enabled/clickable. If you are using the [`GitHub` app](https://github.com/mobile), then make sure to open workflow link in a browser like Chrome or Firefox that has your GitHub account logged in since the in-app browser may not be logged in.
 
 The APKs for both of these are [`debuggable`](https://developer.android.com/studio/debug) and are compatible with each other but they are not compatible with other sources.
-
-**Canary builds:** for a testable APK without digging through workflow artifacts, use the single rolling [canary pre-release](https://github.com/xeriomy/termux-zen/releases/tag/canary). Its Downloads table has one link per bootstrap variant and ABI, plus the commit, build date and SHA-256 checksums. It is refreshed from `master` only after the `Build` and `Unit tests` workflows pass, and the download URL stays the same. See [`docs/CANARY.md`](docs/CANARY.md) for what canary means and which APK to install.
 
 Both universal and architecture specific APKs are released. The APK and bootstrap installation size will be `~180MB` if using universal and `~120MB` if using architecture specific. Check [here](https://github.com/termux/termux-app/issues/2153) for details.
 
@@ -276,8 +273,7 @@ The main Termux constants are defined by [`TermuxConstants`](https://github.com/
 
 Check [Termux Libraries](https://github.com/termux/termux-app/wiki/Termux-Libraries) for how to import termux libraries in plugin apps and [Forking and Local Development](https://github.com/termux/termux-app/wiki/Termux-Libraries#forking-and-local-development) for how to update termux libraries for plugins.
 
-The `versionName` in `build.gradle` files of Termux and its plugin apps must follow the [semantic version `2.0.0` spec](https://semver.org/spec/v2.0.0.html) in the format `major.minor.patch(-prerelease)(+buildmetadata)`. When bumping `versionName` in `build.gradle` files and when creating a tag for new releases on GitHub, make sure to include the patch number as well, like `v0.1.0` instead of just `v0.1`. The `build.gradle` files and `scripts/build-apks.sh` (called by the `Build` and
-`Canary release` workflows) validate the version as well, so a malformed `versionName`
+The `versionName` in `build.gradle` files of Termux and its plugin apps must follow the [semantic version `2.0.0` spec](https://semver.org/spec/v2.0.0.html) in the format `major.minor.patch(-prerelease)(+buildmetadata)`. When bumping `versionName` in `build.gradle` files and when creating a tag for new releases on GitHub, make sure to include the patch number as well, like `v0.1.0` instead of just `v0.1`. The `build.gradle` files and `scripts/build-apks.sh` (called by the `Build` workflow) validate the version as well, so a malformed `versionName`
 fails the build.
 
 ### Commit Messages Guidelines

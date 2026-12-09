@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Build, validate and checksum the five debug APKs for one bootstrap variant.
 #
-# Shared by .github/workflows/debug_build.yml (CI) and
-# .github/workflows/canary.yml (rolling pre-release). Keeping the version-name
-# handling, APK validation and SHA-256 manifest in one place means the two
-# build paths cannot drift apart.
+# Used by .github/workflows/debug_build.yml (CI). Keeping the version-name
+# handling, APK validation and SHA-256 manifest in this one place means they
+# cannot drift apart.
 #
 # Inputs (environment):
 #   PACKAGE_VARIANT   apt-android-7 | apt-android-5                (required)
