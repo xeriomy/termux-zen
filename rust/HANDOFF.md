@@ -23,7 +23,7 @@ Where the port stands (2026-12-09, Phase 1 gate):
   path in `EscapeParser::feed` and inline handling of breaks-only segments with nothing
   pending (`inline_breaks`: CR/LF/VT/FF in Rust, writer scroll machinery, remainder
   delegates); candidate ops are taken by ownership instead of cloned.
-- **Phase 1 gate: still FAILED (ADR-008, ADR-014)** - see Measured. The Phase 1 performance
+- **Phase 1 gate: still FAILED (ADR-008, ADR-014, controller-verified ADR-015)** - see Measured. The Phase 1 performance
   optimizations (ADR-013: one fused scan walk, batched zero-copy delegation, direct positive
   runs; ADR-014: parser ASCII fast path, inline breaks-only segments) improved both
   workloads over ADR-012 and put three of four rows at-or-above Java, but mixed@3000 still
@@ -42,6 +42,11 @@ Where the port stands (2026-12-09, Phase 1 gate):
   | mixed, 3000 (10,689,303 bytes) | 6.45 MB/s | 4.50 MB/s | 0.70x |
   | plain, 300 (418,890 bytes) | 8.88 MB/s | 9.99 MB/s | 1.13x |
   | plain, 3000 (4,248,890 bytes) | 10.72 MB/s | 11.51 MB/s | 1.07x |
+
+  Controller verification rerun at the same tip (ADR-015; same method, separate session):
+  mixed@300 Java 4.67 / Rust 4.42 (0.95x), plain@300 9.29 / 10.24 (1.10x), mixed@3000 6.47 /
+  4.46 (0.69x), plain@3000 10.86 / 11.68 (1.08x). Verdict unchanged: still FAILED (ADR-008) —
+  clear-cut only on mixed@3000, borderline on mixed@300 across sessions, plain passes both.
 
   Plain is above Java at both scales and mixed@300 is at parity, but mixed remains well
   below Java in steady state (3000-repeat row: Rust absolute median rose from ADR-013's

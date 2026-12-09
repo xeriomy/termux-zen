@@ -255,3 +255,21 @@ Consequences:
   reverted by this record; per ADR-008/ADR-009 its disposition remains the checkpoint
   decision.
 
+## ADR-015: Controller verification rerun confirms ADR-014 (gate still FAILED, mixed@3000)
+Status: accepted (2026-12-09); supersedes nothing (ADR-014 numbers stand; this records an independent rerun)
+Context: The controller re-ran the full gate at the round-2 tip (9720d210) as final verification:
+cargo fmt/clippy clean, cargo test 55 passed, JVM 157/157 in Rust mode and under the kill
+switch (JUnit XML counts, cleanTest both modes). EmuBench interleaved medians over 7 runs,
+same invocation as HANDOFF.md: mixed@300 Java 4.67 / Rust 4.42 MB/s (0.95x), plain@300 Java
+9.29 / Rust 10.24 (1.10x), mixed@3000 Java 6.47 / Rust 4.46 (0.69x), plain@3000 Java 10.86 /
+Rust 11.68 (1.08x).
+Decision: The ADR-008 verdict is unchanged: **still FAILED**, solely clear-cut on mixed@3000
+(0.69x here, 0.70x in ADR-014); mixed@300 is borderline across sessions (1.02x there, 0.95x
+here); plain passes at both scales in both sessions. No further optimization was attempted in
+this record: the remaining mixed steady-state gap is per-line JNI operation count in the
+writer/CSI paths (round traces: ~110 direct runs and ~208 candidate evaluations per 8 KiB
+chunk), and closing it would need a deeper redesign (e.g. fewer JNI field/array ops per run,
+or Phase 2's buffer ownership) rather than another dispatch tweak. The Rust path is neither
+disabled nor reverted by this record; per ADR-008/ADR-009 its disposition remains the
+checkpoint decision. No Phase 2 work has started.
+
