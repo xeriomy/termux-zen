@@ -152,3 +152,51 @@ Consequences:
   "Rust" flag runs at Java speed). The Rust path is neither disabled nor reverted by this
   record; per ADR-008/ADR-009 its disposition is the checkpoint decision.
 
+## ADR-013: Phase 1 optimization (fused scan, batched delegation, direct runs); gate still FAILED (ADR-008)
+Status: accepted (2026-12-09); supersedes ADR-012's gate verdict (ADR-012's recorded numbers stand)
+Context: Controller measurements on the ADR-012 tip (3000-scale, 7 interleaved runs) isolated
+three costs: per-segment `apply_segments_copy` (byte-array alloc + `Vec<i8>` copy + int[] +
+JNI entry incl. applySegments' per-call bitmap GC, per text run) dominated the mixed
+regression (0.47x); the two extra finder walks re-walking the chunk with EscapeParser +
+Utf8Mirror were the plain regression (0.80x); and skipping both finders brought plain to
+parity while a single whole-chunk applySegments call reached the ADR-011 baseline on mixed.
+The design implemented here attacks exactly those three costs without changing any ruling
+(chunk rule, guard precedence, failure-kind split, no persisted parser state, kill switch).
+Decision: Record the optimization and this gate's outcome; do not start Phase 2.
+Consequences:
+- One fused walk (`scan_chunk` in `rust/terminal-core/src/lib.rs`) replaces the three walks:
+  same parser sync (DCS-pending value 5 never written to Java), same Utf8Mirror/guard/
+  `osc_prefix`/SixelTracker feeding and candidate anchoring/guarded-stickiness, including
+  string anchoring on the segment walk's guarded fast path. `scan_segments` /
+  `find_csi_candidates` / `find_string_candidates` remain as `#[cfg(test)]` projections;
+  the 53 existing cargo tests pass unchanged (54 with one added Pending test).
+- Delegated ranges are zero-copy and batched: new Java overload
+  `applySegments(byte[], int, int[])` (the 2-arg form delegates with offset 0) lets Rust pass
+  the original chunk buffer; delegated ranges accumulate in a contiguous pending region,
+  flushed in one call before a candidate is evaluated for native application, before a
+  direct positive run, and at chunk end. Failure kinds and `started` semantics are unchanged
+  (PreCall + !started -> 0 fallback; anything else -> 1, never replay). The payload copy in
+  `apply_string_sequence` now transmutes `&[u8]` to `&[i8]` instead of collecting a `Vec<i8>`.
+- Positive runs passing a Rust replication of Java's `applySegments` guards (encoded style
+  not a terminal bitmap via `encode_style`, `mUseLineDrawingG0`/`G1` false, not insert mode;
+  any failed read delegates) are applied directly by the extracted run-writer body
+  (`run_cells_inner`; the `nativeRunCells` JNI entry is a thin wrapper with unchanged
+  pinning/callback behaviour). Partial takes delegate the remainder as a positive segment,
+  exactly Java's remainder loop. Leading CR/LF delegate as a pending positive prefix rather
+  than entering the writer: the writer handles leading breaks identically, but Java's own
+  pre-loop comment records they are "cheaper here than a native call", and breaks-only
+  segments between escapes would otherwise pay a full writer entry per CRLF; delegating the
+  prefix reproduces the combined Java pre-loop + writer behaviour exactly (JVM suite green
+  in Rust mode). Mid-run breaks still go to the writer. All ADR-001..ADR-012 rulings stand.
+- Verified: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+  (54 passed), `cargo build`, `cargo build --release` clean; JVM suite 157/157 in Rust mode
+  and 157/157 under the kill switch (JUnit XML counts).
+- Gate (EmuBench, release `.so`, aarch64, interleaved medians over 7 runs; exact commands in
+  HANDOFF.md): **still FAILED under ADR-008.** Plain: Java 8.32 MB/s, Rust 8.68 MB/s at the
+  default workload (1.04x), and Java 9.86, Rust 9.79 at 10x scale (0.99x). Mixed (escape-heavy):
+  Java 3.65, Rust 3.59 at the default workload (0.98x), and Java 6.00, Rust 4.06 at 10x scale
+  (0.68x). Mixed improved over ADR-012 at both scales (0.67x/0.47x) and plain is at parity
+  within noise, but both workloads at both scales at-or-not-slower is not met, so the gate
+  fails. The Rust path is neither disabled nor reverted by this record; per ADR-008/ADR-009
+  its disposition remains the checkpoint decision.
+
