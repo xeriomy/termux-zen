@@ -393,6 +393,298 @@ fn is_parse_arg(cp: u16) -> bool {
     (b'0' as u16..=b'9' as u16).contains(&cp) || cp == b';' as u16 || cp == b':' as u16
 }
 
+// --- Completed-CSI decoding (pure mirror of `doCsi`/`parseArg`/`getArg`) ---
+
+/// Sentinel `CursorPosition` coordinate meaning "this operation does not move
+/// that coordinate": CHA (`ESC[nG`) sets only the column, VPA (`ESC[nd`) only
+/// the row, while CUP/HVP (`ESC[r;cH/f`) set both. Values derived from CSI
+/// parameters are always `>= 0` (or `-1` before defaulting), never `i32::MIN`.
+pub const CURSOR_KEEP: i32 = i32::MIN;
+
+/// The operation one completed CSI sequence performs, as far as the native
+/// applier reproduces it. `None` from [`csi_op`] means delegate the whole
+/// sequence to Java. `CursorPosition(row, col)` holds the raw arguments Java
+/// passes to `setCursorPosition(x, y)` as `(y, x)`, i.e. 0-based targets before
+/// origin-mode clamping; a coordinate may be [`CURSOR_KEEP`] (see there).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CsiOp {
+    CursorUp(i32),
+    CursorDown(i32),
+    CursorForward(i32),
+    CursorBack(i32),
+    CursorPosition(i32, i32),
+    EraseInDisplay(i32),
+    EraseInLine(i32),
+    /// SGR (`ESC[...m`) with its parameter list as in Java's `mArgs` (`-1` =
+    /// omitted). Carrying the list here is what lets `apply_csi` reproduce
+    /// `selectGraphicRendition` from the op alone.
+    Sgr(Vec<i32>),
+}
+
+/// A completed CSI byte slice split into Java's `doCsi` view of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCsi {
+    /// Final byte of the sequence (0x40..=0x7E).
+    pub final_byte: u8,
+    /// Private marker byte (`?`, `>`, `<`, `=`) when one appears before the
+    /// final byte, else 0. Java's `doCsi` transitions on such a byte wherever
+    /// it occurs in the parameter area, so any of them makes it a private mode.
+    pub private: u8,
+    /// `mArgs` exactly as Java's `parseArg` accumulates them: `-1` for omitted,
+    /// values capped at 9999, at most 32 slots.
+    pub params: Vec<i32>,
+    /// Bit `i` set when parameter `i` was introduced by `:` (a sub-parameter).
+    pub subparam_mask: u32,
+}
+
+/// Splits a completed CSI slice (`ESC [` ... final byte) into its final byte,
+/// private marker and Java-`mArgs` parameter list.
+///
+/// Returns `None` — the caller delegates the slice whole to Java — when the
+/// slice is not a plain param/final CSI: a byte before the final byte that
+/// Java would treat as an intermediate (`0x20..=0x2F`, which enters an
+/// intermediate sub-state at `continueSequence`), an executed control byte,
+/// a non-ASCII byte, a second private marker, or a missing/short prefix or
+/// final byte outside `0x40..=0x7E`.
+pub fn parse_csi(seq: &[u8]) -> Option<ParsedCsi> {
+    if seq.len() < 3 || seq[0] != 0x1B || seq[1] != b'[' {
+        return None;
+    }
+    let final_byte = *seq.last()?;
+    if !(0x40..=0x7E).contains(&final_byte) {
+        return None;
+    }
+    let body = &seq[2..seq.len() - 1];
+    let mut private = 0u8;
+    let mut params: Vec<i32> = vec![-1];
+    let mut subparam_mask: u32 = 0;
+    let mut index = 0usize;
+    for &b in body {
+        match b {
+            b'0'..=b'9' => {
+                let digit = (b - b'0') as i32;
+                let old = params[index];
+                let value = if old < 0 { digit } else { old * 10 + digit };
+                params[index] = value.min(9999);
+            }
+            b';' => {
+                if index + 1 < 32 {
+                    index += 1;
+                    params.push(-1);
+                }
+            }
+            b':' => {
+                if index + 1 < 32 {
+                    index += 1;
+                    params.push(-1);
+                    subparam_mask |= 1 << index;
+                }
+            }
+            b'?' | b'>' | b'<' | b'=' => {
+                if private != 0 {
+                    return None;
+                }
+                private = b;
+            }
+            _ => return None,
+        }
+    }
+    Some(ParsedCsi {
+        final_byte,
+        private,
+        params,
+        subparam_mask,
+    })
+}
+
+/// Java's `getArg(index, default, true)`: the stored argument, or `default`
+/// when it is omitted (`-1`) or explicitly 0.
+fn arg_or_default(params: &[i32], index: usize, default: i32) -> i32 {
+    let value = params.get(index).copied().unwrap_or(-1);
+    if value <= 0 {
+        default
+    } else {
+        value
+    }
+}
+
+/// Maps a parsed CSI to the operation the native applier reproduces, mirroring
+/// `doCsi`'s argument defaults: cursor motions default 0/omitted to 1, erases
+/// default to 0. Any private marker, and every final byte outside
+/// CUU/CUD/CUF/CUB/CUP/HVP/CHA/VPA/ED/EL/SGR, returns `None` (delegate).
+pub fn csi_op(final_byte: u8, private: u8, params: &[i32]) -> Option<CsiOp> {
+    if private != 0 {
+        return None;
+    }
+    match final_byte {
+        b'A' => Some(CsiOp::CursorUp(arg_or_default(params, 0, 1))),
+        b'B' => Some(CsiOp::CursorDown(arg_or_default(params, 0, 1))),
+        b'C' => Some(CsiOp::CursorForward(arg_or_default(params, 0, 1))),
+        b'D' => Some(CsiOp::CursorBack(arg_or_default(params, 0, 1))),
+        b'H' | b'f' => Some(CsiOp::CursorPosition(
+            arg_or_default(params, 0, 1) - 1,
+            arg_or_default(params, 1, 1) - 1,
+        )),
+        b'G' => Some(CsiOp::CursorPosition(
+            CURSOR_KEEP,
+            arg_or_default(params, 0, 1) - 1,
+        )),
+        b'd' => Some(CsiOp::CursorPosition(
+            arg_or_default(params, 0, 1) - 1,
+            CURSOR_KEEP,
+        )),
+        b'J' => Some(CsiOp::EraseInDisplay(arg_or_default(params, 0, 0))),
+        b'K' => Some(CsiOp::EraseInLine(arg_or_default(params, 0, 0))),
+        b'm' => Some(CsiOp::Sgr(if params.is_empty() {
+            vec![-1]
+        } else {
+            params.to_vec()
+        })),
+        _ => None,
+    }
+}
+
+/// The style state `selectGraphicRendition` mutates (`mForeColor`, `mBackColor`,
+/// `mUnderlineColor`, `mEffect` in Java).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SgrState {
+    pub fore: i32,
+    pub back: i32,
+    pub underline: i32,
+    pub effect: i32,
+}
+
+/// `TextStyle.COLOR_INDEX_FOREGROUND`.
+const COLOR_INDEX_FOREGROUND: i32 = 256;
+/// `TextStyle.COLOR_INDEX_BACKGROUND`.
+const COLOR_INDEX_BACKGROUND: i32 = 257;
+/// `TextStyle.NUM_INDEXED_COLORS`.
+const NUM_INDEXED_COLORS: i32 = 259;
+
+const EFFECT_BOLD: i32 = 1;
+const EFFECT_ITALIC: i32 = 1 << 1;
+const EFFECT_UNDERLINE: i32 = 1 << 2;
+const EFFECT_BLINK: i32 = 1 << 3;
+const EFFECT_INVERSE: i32 = 1 << 4;
+const EFFECT_INVISIBLE: i32 = 1 << 5;
+const EFFECT_STRIKETHROUGH: i32 = 1 << 6;
+const EFFECT_DIM: i32 = 1 << 8;
+
+/// Applies one semicolon-form SGR parameter list to the style state, mirroring
+/// `selectGraphicRendition` exactly — including its truncated-extended-color
+/// quirks (an unconsumed `2`/`5`/bogus first argument is re-read as a code,
+/// an out-of-range RGB still consumes its slots, omitted arguments read as
+/// code 0 via `getArg(i, 0, false)`).
+///
+/// Precondition: the list carries no sub-parameters (`:` forms are delegated
+/// whole to Java by the caller), so the loop never skips a sub-parameter and
+/// code 4 is always the plain underline set.
+pub fn apply_sgr(params: &[i32], st: &mut SgrState) {
+    // Java: mArgIndex starts at 0 with mArgs[0] = -1 for an empty list.
+    let m_arg_index = if params.is_empty() {
+        0
+    } else {
+        (params.len() - 1).min(31)
+    };
+    let raw = |i: usize| params.get(i).copied().unwrap_or(-1);
+    // getArg(i, 0, false): -1 (omitted) reads as 0, everything else as stored.
+    let code_of = |i: usize| {
+        let v = raw(i);
+        if v < 0 {
+            0
+        } else {
+            v
+        }
+    };
+    let mut i = 0usize;
+    while i <= m_arg_index {
+        let code = code_of(i);
+        match code {
+            0 => {
+                st.fore = COLOR_INDEX_FOREGROUND;
+                st.back = COLOR_INDEX_BACKGROUND;
+                st.effect = 0;
+            }
+            1 => st.effect |= EFFECT_BOLD,
+            2 => st.effect |= EFFECT_DIM,
+            3 => st.effect |= EFFECT_ITALIC,
+            4 => st.effect |= EFFECT_UNDERLINE,
+            5 => st.effect |= EFFECT_BLINK,
+            7 => st.effect |= EFFECT_INVERSE,
+            8 => st.effect |= EFFECT_INVISIBLE,
+            9 => st.effect |= EFFECT_STRIKETHROUGH,
+            22 => st.effect &= !(EFFECT_BOLD | EFFECT_DIM),
+            23 => st.effect &= !EFFECT_ITALIC,
+            24 => st.effect &= !EFFECT_UNDERLINE,
+            25 => st.effect &= !EFFECT_BLINK,
+            27 => st.effect &= !EFFECT_INVERSE,
+            28 => st.effect &= !EFFECT_INVISIBLE,
+            29 => st.effect &= !EFFECT_STRIKETHROUGH,
+            30..=37 => st.fore = code - 30,
+            38 | 48 | 58 => {
+                if i + 2 <= m_arg_index {
+                    let first_arg = raw(i + 1);
+                    if first_arg == 2 {
+                        if i + 4 <= m_arg_index {
+                            let (r, g, b) = (code_of(i + 2), code_of(i + 3), code_of(i + 4));
+                            if r <= 255 && g <= 255 && b <= 255 {
+                                let argb = 0xFF00_0000u32 as i32 | (r << 16) | (g << 8) | b;
+                                match code {
+                                    38 => st.fore = argb,
+                                    48 => st.back = argb,
+                                    _ => st.underline = argb,
+                                }
+                            }
+                            // Out-of-range components: Java finishes+logs only;
+                            // the slots are still consumed either way.
+                            i += 4;
+                        }
+                        // Too few RGB arguments: warn-only in Java, no consume.
+                    } else if first_arg == 5 {
+                        let color = code_of(i + 2);
+                        i += 2;
+                        if (0..NUM_INDEXED_COLORS).contains(&color) {
+                            match code {
+                                38 => st.fore = color,
+                                48 => st.back = color,
+                                _ => st.underline = color,
+                            }
+                        }
+                    }
+                    // Any other first argument: finish+log in Java, no consume.
+                }
+                // code 38/48/58 with fewer than 2 following args: skipped.
+            }
+            39 => st.fore = COLOR_INDEX_FOREGROUND,
+            40..=47 => st.back = code - 40,
+            49 => st.back = COLOR_INDEX_BACKGROUND,
+            59 => st.underline = COLOR_INDEX_FOREGROUND,
+            90..=97 => st.fore = code - 90 + 8,
+            100..=107 => st.back = code - 100 + 8,
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// `TextStyle.encode(fore, back, effect)`: packs colors/effects into a cell
+/// style long (9 effect bits; indexed colors in 9 bits at shifts 40/16, or
+/// truecolor with the `1<<9`/`1<<10` flags when the top byte is `0xFF`).
+pub fn encode_style(fore: i32, back: i32, effect: i32) -> i64 {
+    let mut result: i64 = (effect as i64) & 0x1FF;
+    if fore as u32 & 0xFF00_0000 == 0xFF00_0000 {
+        result |= (1 << 9) | (((fore as i64) & 0x00FF_FFFF) << 40);
+    } else {
+        result |= ((fore as i64) & 0x1FF) << 40;
+    }
+    if back as u32 & 0xFF00_0000 == 0xFF00_0000 {
+        result |= (1 << 10) | (((back as i64) & 0x00FF_FFFF) << 16);
+    } else {
+        result |= ((back as i64) & 0x1FF) << 16;
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -980,5 +1272,282 @@ mod tests {
         p.sync(ESC_NONE, 1);
         assert_eq!(p.feed(0x80), Ground);
         assert_eq!(p.state, ESC_NONE);
+    }
+
+    // --- CSI op decoding (Task 3) ---
+    // Expected values hand-derived from TerminalEmulator.getArg/doCsi and
+    // selectGraphicRendition: getArg(idx, default, treatZeroAsDefault=true)
+    // returns default when the stored arg is -1 (omitted) or 0.
+
+    #[test]
+    fn csi_op_cursor_defaults() {
+        // Missing params and explicit 0 both default to 1 for cursor movements.
+        assert_eq!(csi_op(b'A', 0, &[]), Some(CsiOp::CursorUp(1)));
+        assert_eq!(csi_op(b'A', 0, &[-1]), Some(CsiOp::CursorUp(1)));
+        assert_eq!(csi_op(b'A', 0, &[0]), Some(CsiOp::CursorUp(1)));
+        assert_eq!(csi_op(b'A', 0, &[3]), Some(CsiOp::CursorUp(3)));
+        assert_eq!(csi_op(b'B', 0, &[]), Some(CsiOp::CursorDown(1)));
+        assert_eq!(csi_op(b'B', 0, &[0]), Some(CsiOp::CursorDown(1)));
+        assert_eq!(csi_op(b'C', 0, &[2]), Some(CsiOp::CursorForward(2)));
+        assert_eq!(csi_op(b'D', 0, &[-1]), Some(CsiOp::CursorBack(1)));
+        assert_eq!(csi_op(b'D', 0, &[0]), Some(CsiOp::CursorBack(1)));
+    }
+
+    #[test]
+    fn csi_op_cursor_position() {
+        // CUP/HVP: CursorPosition(row_arg - 1, col_arg - 1), each defaulting to 1.
+        assert_eq!(csi_op(b'H', 0, &[]), Some(CsiOp::CursorPosition(0, 0)));
+        assert_eq!(csi_op(b'H', 0, &[0, 0]), Some(CsiOp::CursorPosition(0, 0)));
+        assert_eq!(csi_op(b'H', 0, &[3]), Some(CsiOp::CursorPosition(2, 0)));
+        assert_eq!(csi_op(b'H', 0, &[3, 5]), Some(CsiOp::CursorPosition(2, 4)));
+        assert_eq!(csi_op(b'f', 0, &[2, 4]), Some(CsiOp::CursorPosition(1, 3)));
+        // CHA ('G') keeps the row; VPA ('d') keeps the column (CURSOR_KEEP).
+        assert_eq!(
+            csi_op(b'G', 0, &[]),
+            Some(CsiOp::CursorPosition(CURSOR_KEEP, 0))
+        );
+        assert_eq!(
+            csi_op(b'G', 0, &[7]),
+            Some(CsiOp::CursorPosition(CURSOR_KEEP, 6))
+        );
+        assert_eq!(
+            csi_op(b'd', 0, &[5]),
+            Some(CsiOp::CursorPosition(4, CURSOR_KEEP))
+        );
+        assert_eq!(
+            csi_op(b'd', 0, &[0]),
+            Some(CsiOp::CursorPosition(0, CURSOR_KEEP))
+        );
+    }
+
+    #[test]
+    fn csi_op_erase_defaults() {
+        // Erase args use getArg0(0): omitted and explicit 0 both mean 0.
+        assert_eq!(csi_op(b'J', 0, &[]), Some(CsiOp::EraseInDisplay(0)));
+        assert_eq!(csi_op(b'J', 0, &[0]), Some(CsiOp::EraseInDisplay(0)));
+        assert_eq!(csi_op(b'J', 0, &[-1]), Some(CsiOp::EraseInDisplay(0)));
+        assert_eq!(csi_op(b'J', 0, &[2]), Some(CsiOp::EraseInDisplay(2)));
+        assert_eq!(csi_op(b'K', 0, &[]), Some(CsiOp::EraseInLine(0)));
+        assert_eq!(csi_op(b'K', 0, &[1]), Some(CsiOp::EraseInLine(1)));
+        assert_eq!(csi_op(b'K', 0, &[2]), Some(CsiOp::EraseInLine(2)));
+    }
+
+    #[test]
+    fn csi_op_private_and_unknown_delegate() {
+        // Any private marker delegates the whole sequence to Java.
+        assert_eq!(csi_op(b'h', b'?', &[25]), None);
+        assert_eq!(csi_op(b'A', b'?', &[1]), None);
+        assert_eq!(csi_op(b'm', b'?', &[31]), None);
+        assert_eq!(csi_op(b'c', b'>', &[0]), None);
+        assert_eq!(csi_op(b'm', b'<', &[1]), None);
+        assert_eq!(csi_op(b'm', b'=', &[1]), None);
+        // Unknown / uncovered final bytes delegate (insert/delete lines and chars,
+        // scroll regions, mode setting, tabulation, HPR/HPA, CNL/CPL, ...).
+        for &f in b"@EFILMPSTXZ`abceghlnrstupq" {
+            assert_eq!(csi_op(f, 0, &[1]), None, "final byte {}", f as char);
+        }
+    }
+
+    #[test]
+    fn csi_op_sgr_params() {
+        assert_eq!(csi_op(b'm', 0, &[0]), Some(CsiOp::Sgr(vec![0])));
+        assert_eq!(csi_op(b'm', 0, &[1, 34]), Some(CsiOp::Sgr(vec![1, 34])));
+        assert_eq!(
+            csi_op(b'm', 0, &[38, 5, 208]),
+            Some(CsiOp::Sgr(vec![38, 5, 208]))
+        );
+        // Empty (ESC[m in Java: one omitted arg) normalizes to a single -1.
+        assert_eq!(csi_op(b'm', 0, &[]), Some(CsiOp::Sgr(vec![-1])));
+        assert_eq!(csi_op(b'm', 0, &[-1]), Some(CsiOp::Sgr(vec![-1])));
+    }
+
+    #[test]
+    fn parse_csi_splits_completed_sequences() {
+        let p = parse_csi(b"\x1b[1;34m").expect("sgr");
+        assert_eq!(p.final_byte, b'm');
+        assert_eq!(p.private, 0);
+        assert_eq!(p.params, vec![1, 34]);
+        assert_eq!(p.subparam_mask, 0);
+
+        let p = parse_csi(b"\x1b[m").expect("empty sgr");
+        assert_eq!(p.final_byte, b'm');
+        assert_eq!(p.params, vec![-1]);
+
+        let p = parse_csi(b"\x1b[;31m").expect("leading omitted");
+        assert_eq!(p.params, vec![-1, 31]);
+
+        let p = parse_csi(b"\x1b[2;5H").expect("cup");
+        assert_eq!(p.final_byte, b'H');
+        assert_eq!(p.params, vec![2, 5]);
+
+        // Private markers are reported (csi_op then delegates).
+        let p = parse_csi(b"\x1b[?25h").expect("private");
+        assert_eq!(p.final_byte, b'h');
+        assert_eq!(p.private, b'?');
+        assert_eq!(p.params, vec![25]);
+
+        let p = parse_csi(b"\x1b[>41;320c").expect("bigger-than");
+        assert_eq!(p.private, b'>');
+        assert_eq!(p.params, vec![41, 320]);
+
+        // Colon separators mark sub-parameters, indices as in Java's mArgs.
+        let p = parse_csi(b"\x1b[38:2::255:0:0m").expect("colon rgb");
+        assert_eq!(p.params, vec![38, 2, -1, 255, 0, 0]);
+        assert_ne!(p.subparam_mask, 0);
+
+        let p = parse_csi(b"\x1b[4:3m").expect("colon underline");
+        assert_eq!(p.params, vec![4, 3]);
+        assert_eq!(p.subparam_mask, 1 << 1);
+    }
+
+    #[test]
+    fn parse_csi_caps_params_like_java() {
+        // parseArg caps every value at 9999.
+        let p = parse_csi(b"\x1b[12345A").expect("cap");
+        assert_eq!(p.params, vec![9999]);
+        // More than 32 slots: separators stop advancing at index 31 and the
+        // remaining digits fold into the last slot, exactly as parseArg does.
+        let mut seq = b"\x1b[".to_vec();
+        for _ in 0..40 {
+            seq.extend_from_slice(b"1;");
+        }
+        seq.push(b'A');
+        let p = parse_csi(&seq).expect("many params");
+        assert_eq!(p.params.len(), 32);
+        assert_eq!(
+            csi_op(p.final_byte, p.private, &p.params),
+            Some(CsiOp::CursorUp(1))
+        );
+    }
+
+    #[test]
+    fn parse_csi_rejects_intermediate_and_unsupported_bytes() {
+        // Intermediate bytes (0x20..=0x2F) before the final byte: Java enters an
+        // intermediate sub-state, so the slice is not a plain parameter list.
+        assert_eq!(parse_csi(b"\x1b[12$r"), None);
+        assert_eq!(parse_csi(b"\x1b[5 q"), None);
+        assert_eq!(parse_csi(b"\x1b[1!p"), None);
+        assert_eq!(parse_csi(b"\x1b[2'q"), None);
+        assert_eq!(parse_csi(b"\x1b[3*x"), None);
+        // An executed control byte inside the sequence (LF) leaves state untouched
+        // in Java but has a side effect Rust must not skip: delegate.
+        assert_eq!(parse_csi(b"\x1b[3\n1m"), None);
+        // Not a completed CSI slice at all.
+        assert_eq!(parse_csi(b"\x1b[31"), None);
+        assert_eq!(parse_csi(b"[31m"), None);
+        assert_eq!(parse_csi(b"\x1b[31\xc3\xa9"), None);
+        assert_eq!(parse_csi(b""), None);
+    }
+
+    // --- SGR application (mirrors selectGraphicRendition, semicolon forms) ---
+
+    fn sgr_state() -> SgrState {
+        SgrState {
+            fore: 256,
+            back: 257,
+            underline: 256,
+            effect: 0,
+        }
+    }
+
+    #[test]
+    fn csi_sgr_basic_codes() {
+        // ESC[m (omitted arg) and ESC[0m both reset via getArg(i, 0, false).
+        let mut st = SgrState {
+            fore: 1,
+            back: 2,
+            underline: 3,
+            effect: 0x1FF,
+        };
+        apply_sgr(&[-1], &mut st);
+        assert_eq!((st.fore, st.back, st.effect), (256, 257, 0));
+        // Reset does not touch the underline color in Java.
+        assert_eq!(st.underline, 3);
+
+        let mut st = sgr_state();
+        apply_sgr(&[1, 3, 4, 9], &mut st);
+        assert_eq!(st.effect, 1 | 2 | 4 | 64);
+        apply_sgr(&[22, 24], &mut st);
+        assert_eq!(st.effect, 2 | 64);
+        apply_sgr(&[23, 29], &mut st);
+        assert_eq!(st.effect, 0);
+        apply_sgr(&[2, 5, 7, 8], &mut st);
+        assert_eq!(st.effect, 256 | 8 | 16 | 32);
+        apply_sgr(&[25, 27, 28], &mut st);
+        assert_eq!(st.effect, 256);
+
+        // Standard and bright colors, defaults.
+        apply_sgr(&[31, 42], &mut st);
+        assert_eq!((st.fore, st.back), (1, 2));
+        apply_sgr(&[91, 103], &mut st);
+        assert_eq!((st.fore, st.back), (9, 11));
+        apply_sgr(&[39, 49], &mut st);
+        assert_eq!((st.fore, st.back), (256, 257));
+        apply_sgr(&[58, 5, 9, 59], &mut st);
+        assert_eq!(st.underline, 256);
+    }
+
+    #[test]
+    fn csi_sgr_extended_colors() {
+        let mut st = sgr_state();
+        apply_sgr(&[38, 5, 208], &mut st);
+        assert_eq!(st.fore, 208);
+        apply_sgr(&[48, 5, 0], &mut st);
+        assert_eq!(st.back, 0);
+        // Out-of-range index is warn-only in Java: color unchanged.
+        apply_sgr(&[38, 5, 259], &mut st);
+        assert_eq!(st.fore, 208);
+        // 24-bit form.
+        apply_sgr(&[38, 2, 255, 16, 0], &mut st);
+        assert_eq!(st.fore, 0xFF00_0000u32 as i32 | (255 << 16) | (16 << 8));
+        apply_sgr(&[48, 2, 1, 2, 3], &mut st);
+        assert_eq!(st.back, 0xFF00_0000u32 as i32 | (1 << 16) | (2 << 8) | 3);
+        // Out-of-range RGB: Java logs/finishes the sequence but still consumes
+        // the five slots; the color is unchanged and parsing continues.
+        apply_sgr(&[38, 2, 256, 0, 0, 1], &mut st);
+        assert_eq!(st.fore, 0xFF00_0000u32 as i32 | (255 << 16) | (16 << 8));
+        assert_ne!(st.effect & 1, 0, "trailing bold must still apply");
+    }
+
+    #[test]
+    fn csi_sgr_quirky_truncated_forms() {
+        let mut st = sgr_state();
+        // Too few RGB args: Java warns and does NOT consume the "2", so the
+        // following iterations read 2 as DIM and 255 as an unknown code.
+        apply_sgr(&[38, 2, 255], &mut st);
+        assert_eq!(st.fore, 256);
+        assert_ne!(st.effect & 256, 0, "the unconsumed 2 sets DIM");
+        // 38 at the very end: i+2 > mArgIndex, skipped entirely.
+        let mut st = sgr_state();
+        apply_sgr(&[1, 38], &mut st);
+        assert_eq!((st.fore, st.effect), (256, 1));
+        // Invalid first extended argument: Java finishes the sequence (no color
+        // set) and keeps looping, so the bogus argument is read as a code next.
+        let mut st = sgr_state();
+        apply_sgr(&[38, 1], &mut st);
+        assert_eq!(st.fore, 256);
+        assert_ne!(st.effect & 1, 0, "the unconsumed 1 sets BOLD");
+        // An omitted extended index reads as 0 via getArg(i, 0, false).
+        let mut st = sgr_state();
+        apply_sgr(&[38, 5, -1], &mut st);
+        assert_eq!(st.fore, 0);
+    }
+
+    #[test]
+    fn csi_style_encode_matches_textstyle() {
+        // TextStyle.NORMAL: indexed default fg/bg, no effects.
+        assert_eq!(encode_style(256, 257, 0), (256i64 << 40) | (257i64 << 16));
+        // Indexed colors and effect bits (effect masked to 9 bits as in Java).
+        assert_eq!(
+            encode_style(1, 2, 1 | 256 | (1 << 12)),
+            (1i64 << 40) | (2i64 << 16) | 1 | 256
+        );
+        // Truecolor: 0xFF000000 top byte sets the truecolor flags.
+        let fore = 0xFF00_0000u32 as i32 | (255 << 16) | (16 << 8);
+        let back = 0xFF00_0000u32 as i32 | 7;
+        assert_eq!(
+            encode_style(fore, back, 0),
+            (1i64 << 9) | (0xFF1000i64 << 40) | (1i64 << 10) | (7i64 << 16)
+        );
     }
 }

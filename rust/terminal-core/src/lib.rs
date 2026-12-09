@@ -15,7 +15,9 @@
 //!
 //! A fast run may also carry CR / LF / VT / FF: in the ground state those are cursor motion and
 //! scrolling only, which `nativeRunCells` reproduces inline (see ADR-011) and otherwise hands to
-//! Java's `processCodePoint`. Every other byte still goes through Java's `processByte`.
+//! Java's `processCodePoint`. Every other byte still goes through Java's `processByte`, except
+//! completed in-chunk CSI cursor/erase/SGR sequences, which `apply_csi` reproduces in Rust
+//! exactly (writing the same Java fields `doCsi` would) when Java is grounded at their start.
 
 mod parser;
 
@@ -505,47 +507,129 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
     };
     let _ = env.delete_local_ref(class);
 
-    // SAFETY: the array is only read and released without copying back when `elements` drops.
-    let elements =
+    // Copy the chunk out: delegated sub-ranges go back through Java as copies,
+    // and the array must not stay pinned while Java is called.
+    let data: Vec<u8> = {
+        // SAFETY: the array is only read and released without copying back when `elements` drops.
         match unsafe { env.get_array_elements(&buffer, jni::objects::ReleaseMode::NoCopyBack) } {
-            Ok(e) => e,
+            Ok(elements) => {
+                // SAFETY: the VM guarantees at least `len` bytes (Java passes the array's
+                // length), and the slice is only read while pinned.
+                unsafe { std::slice::from_raw_parts(elements.as_ptr() as *const u8, len) }.to_vec()
+            }
             Err(_) => return 0,
-        };
-    // SAFETY: `elements` pins the Java byte array for as long as it lives, the VM guarantees at
-    // least `len` bytes (Java passes the array's length), and the slice is only read.
-    let data: &[u8] = unsafe { std::slice::from_raw_parts(elements.as_ptr() as *const u8, len) };
+        }
+    };
 
     // Split the chunk by parser classification: positive segment = fast run
     // (printable ASCII + CR/LF/VT/FF in the ground state), negative = bytes for
-    // processByte. Ground runs thus go through the existing nativeRunCells path
-    // inside applySegments; every sequence byte range delegates to Java.
-    let segments = scan_segments(data, java_state, utf8_to_follow, dcs_esc_pending);
+    // processByte. Inside negative segments, completed in-chunk CSI sequences
+    // with a decoded op are applied natively when Java is grounded at their
+    // start; everything else delegates byte-exact through applySegments.
+    let segments = scan_segments(&data, java_state, utf8_to_follow, dcs_esc_pending);
+    let candidates = find_csi_candidates(&data, java_state, utf8_to_follow, dcs_esc_pending);
 
-    // Nothing has been applied yet, so array failures fall back to Java's loop.
-    let seg_array = match env.new_int_array(segments.len() as i32) {
-        Ok(a) => a,
-        Err(_) => return 0,
-    };
-    if env.set_int_array_region(&seg_array, 0, &segments).is_err() {
-        let _ = env.delete_local_ref(seg_array);
-        return 0;
-    }
-    // SAFETY: `apply_id` is applySegments(byte[], int[]) of this class, and the arguments match
-    // its signature.
-    let r = unsafe {
-        env.call_method_unchecked(
-            &emulator,
-            apply_id,
-            ReturnType::Primitive(Primitive::Void),
-            &[
-                JValue::Object(&buffer).as_jni(),
-                JValue::Object(&seg_array).as_jni(),
-            ],
-        )
-    };
-    let _ = env.delete_local_ref(seg_array);
-    if r.is_err() {
-        return 1;
+    let mut st = RunState::default();
+    let mut pos = 0usize;
+    let mut cand_idx = 0usize;
+    // Until the first segment is applied or delegated, a delegation failure can
+    // still fall back to Java's byte loop for the whole chunk (return 0).
+    let mut started = false;
+    for &seg in &segments {
+        if seg > 0 {
+            let run_len = seg as usize;
+            if !apply_segments_copy(
+                &mut env,
+                &emulator,
+                apply_id,
+                &data[pos..pos + run_len],
+                seg,
+            ) {
+                if !started {
+                    let _ = env.exception_clear();
+                    return 0;
+                }
+                return 1;
+            }
+            started = true;
+            pos += run_len;
+            invalidate_csi_state(&mut st);
+            continue;
+        }
+        let seg_end = pos + (-seg) as usize;
+        let mut cur = pos;
+        while cur < seg_end {
+            while cand_idx < candidates.len() && candidates[cand_idx].end <= cur {
+                cand_idx += 1;
+            }
+            let cand = candidates
+                .get(cand_idx)
+                .filter(|c| c.start >= cur && c.end <= seg_end);
+            let Some(cand) = cand else {
+                let n = (seg_end - cur) as i32;
+                if !apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..seg_end], -n) {
+                    if !started {
+                        let _ = env.exception_clear();
+                        return 0;
+                    }
+                    return 1;
+                }
+                started = true;
+                invalidate_csi_state(&mut st);
+                break;
+            };
+            let (c_start, c_end) = (cand.start, cand.end);
+            if c_start > cur {
+                let n = (c_start - cur) as i32;
+                if !apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..c_start], -n) {
+                    if !started {
+                        let _ = env.exception_clear();
+                        return 0;
+                    }
+                    return 1;
+                }
+                started = true;
+                invalidate_csi_state(&mut st);
+                cur = c_start;
+                continue;
+            }
+            // cur == c_start: apply natively only when Java is grounded right
+            // before the sequence (so skipping its bytes leaves Java exactly
+            // where it would be after processing them), the op is reproduced
+            // exactly, and colon-subparameter SGR (delegated whole) is absent.
+            let delegate_sgr =
+                matches!(&cand.op, Some(parser::CsiOp::Sgr(_))) && cand.subparam_mask != 0;
+            let grounded = get_i(&mut env, &emulator, ids.escape_state)
+                .map(|s| s == 0)
+                .unwrap_or(false)
+                && get_b(&mut env, &emulator, ids.utf8_to_follow)
+                    .map(|u| u == 0)
+                    .unwrap_or(false);
+            let applied = !delegate_sgr
+                && grounded
+                && cand
+                    .op
+                    .clone()
+                    .is_some_and(|op| apply_csi(&mut env, &emulator, &ids, &mut st, op));
+            if applied {
+                started = true;
+                cur = c_end;
+            } else {
+                let n = (c_end - cur) as i32;
+                if !apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..c_end], -n) {
+                    if !started {
+                        let _ = env.exception_clear();
+                        return 0;
+                    }
+                    return 1;
+                }
+                started = true;
+                invalidate_csi_state(&mut st);
+                cur = c_end;
+            }
+            cand_idx += 1;
+        }
+        pos = seg_end;
     }
     1
 }
@@ -623,14 +707,24 @@ struct Ids {
     escape_state: JFieldID,
     utf8_to_follow: JFieldID,
     dcs_esc: JFieldID,
+    fore_color: JFieldID,
+    back_color: JFieldID,
+    underline_color: JFieldID,
+    effect: JFieldID,
+    main_buffer: JFieldID,
     row_clear: JMethodID,
     emit: JMethodID,
     process_cp: JMethodID,
     slow: JMethodID,
+    block_set: JMethodID,
+    clear_transcript: JMethodID,
 }
 
 /// `DECSET_BIT_AUTOWRAP` in TerminalEmulator (`1 << 3`): pending-wrap behaviour is on.
 const DECSET_BIT_AUTOWRAP: i32 = 1 << 3;
+
+/// `DECSET_BIT_ORIGIN_MODE` in TerminalEmulator (`1 << 2`): cursor addressing is margin-relative.
+const DECSET_BIT_ORIGIN_MODE: i32 = 1 << 2;
 
 static IDS: std::sync::OnceLock<Ids> = std::sync::OnceLock::new();
 
@@ -696,6 +790,17 @@ fn init_ids(env: &mut JNIEnv) -> Option<Ids> {
         escape_state: env.get_field_id(&emu_class, "mEscapeState", "I").ok()?,
         utf8_to_follow: env.get_field_id(&emu_class, "mUtf8ToFollow", "B").ok()?,
         dcs_esc: env.get_field_id(&emu_class, "ESC_DCS__ESC", "Z").ok()?,
+        fore_color: env.get_field_id(&emu_class, "mForeColor", "I").ok()?,
+        back_color: env.get_field_id(&emu_class, "mBackColor", "I").ok()?,
+        underline_color: env.get_field_id(&emu_class, "mUnderlineColor", "I").ok()?,
+        effect: env.get_field_id(&emu_class, "mEffect", "I").ok()?,
+        main_buffer: env
+            .get_field_id(
+                &emu_class,
+                "mMainBuffer",
+                "Lcom/termux/terminal/TerminalBuffer;",
+            )
+            .ok()?,
         row_clear: env.get_method_id(&row_class, "clear", "(J)V").ok()?,
         emit: env
             .get_method_id(&emu_class, "emitCodePoint", "(I)V")
@@ -705,6 +810,12 @@ fn init_ids(env: &mut JNIEnv) -> Option<Ids> {
             .ok()?,
         slow: env
             .get_method_id(&emu_class, "emitAsciiRunSlow", "([BII)V")
+            .ok()?,
+        block_set: env
+            .get_method_id(&screen_class, "blockSet", "(IIIIIJ)V")
+            .ok()?,
+        clear_transcript: env
+            .get_method_id(&screen_class, "clearTranscript", "()V")
             .ok()?,
     };
     let _ = IDS.set(found);
@@ -734,6 +845,13 @@ struct RunState {
     /// Inline scrolls updated the mirrored scroll fields; they are written back on the next
     /// flush (before any Java delegate, and at the end of the run).
     scroll_dirty: bool,
+    /// The current SGR style fields (`mForeColor`/`mBackColor`/`mUnderlineColor`/`mEffect`),
+    /// loaded lazily by `ensure_style` for native CSI application.
+    fore: i32,
+    back: i32,
+    underline: i32,
+    effect: i32,
+    style_loaded: bool,
     /// Lazy-load flags: most segments never scroll or wrap, so the margin/scroll fields are
     /// only read when a CR, LF or boundary actually needs them (see the `ensure_*` helpers).
     margins_loaded: bool,
@@ -817,6 +935,434 @@ fn ensure_scroll_group(
     ensure_margins(env, emu, ids, st);
     ensure_buf_dims(env, screen, ids, st);
     ensure_counters(env, emu, screen, ids, st);
+}
+
+/// Loads the SGR style fields for native CSI application. Strict: returns
+/// `false` (nothing loaded) when any field cannot be read, so the caller
+/// delegates the sequence whole instead of guessing from stale defaults.
+fn ensure_style(env: &mut JNIEnv, emu: &JObject, ids: &Ids, st: &mut RunState) -> bool {
+    if st.style_loaded {
+        return true;
+    }
+    let (Some(fore), Some(back), Some(underline), Some(effect)) = (
+        get_i(env, emu, ids.fore_color),
+        get_i(env, emu, ids.back_color),
+        get_i(env, emu, ids.underline_color),
+        get_i(env, emu, ids.effect),
+    ) else {
+        return false;
+    };
+    st.fore = fore;
+    st.back = back;
+    st.underline = underline;
+    st.effect = effect;
+    st.style_loaded = true;
+    true
+}
+
+/// Marks the mirrored margin/style state stale after bytes were delegated to
+/// Java (which may have moved the cursor or changed the style): the next
+/// native CSI re-reads every field it uses from Java.
+fn invalidate_csi_state(st: &mut RunState) {
+    st.margins_loaded = false;
+    st.style_loaded = false;
+}
+
+/// Applies one cursor-motion CSI (CUU/CUD/CUF/CUB/CUP/HVP/CHA/VPA) exactly as
+/// `doCsi` + `setCursorRow`/`setCursorCol`/`setCursorPosition` would: same
+/// clamping formulas (origin-mode margins for CUP/HVP, plain rows/columns for
+/// CHA/VPA), same pending-wrap clear. Every field is read strictly first, so a
+/// failed read returns `false` (delegate whole) before anything was written.
+fn apply_cursor(
+    env: &mut JNIEnv,
+    emu: &JObject,
+    ids: &Ids,
+    st: &mut RunState,
+    op: &parser::CsiOp,
+) -> bool {
+    let (
+        Some(row),
+        Some(col),
+        Some(left),
+        Some(right),
+        Some(top),
+        Some(bottom),
+        Some(rows),
+        Some(cols),
+        Some(flags),
+    ) = (
+        get_i(env, emu, ids.cursor_row),
+        get_i(env, emu, ids.cursor_col),
+        get_i(env, emu, ids.left),
+        get_i(env, emu, ids.right),
+        get_i(env, emu, ids.top),
+        get_i(env, emu, ids.bottom),
+        get_i(env, emu, ids.emu_rows),
+        get_i(env, emu, ids.emu_cols),
+        get_i(env, emu, ids.dec_flags),
+    )
+    else {
+        return false;
+    };
+    if rows <= 0 || cols <= 0 {
+        return false;
+    }
+    let (row, col) = (row as i64, col as i64);
+    let (rows, cols) = (rows as i64, cols as i64);
+    // (new_row, new_col, write_row, write_col) per Java's setter each op uses.
+    let (new_row, new_col, write_row, write_col) = match op {
+        parser::CsiOp::CursorUp(n) => (0.max(row - *n as i64), col, true, false),
+        parser::CsiOp::CursorDown(n) => ((row + *n as i64).min(rows - 1), col, true, false),
+        parser::CsiOp::CursorForward(n) => {
+            (row, (col + *n as i64).min(right as i64 - 1), false, true)
+        }
+        parser::CsiOp::CursorBack(n) => (row, (col - *n as i64).max(left as i64), false, true),
+        parser::CsiOp::CursorPosition(ra, ca) => {
+            // (ra, ca) are the 0-based targets: Java's setCursorPosition(x=ca, y=ra).
+            let origin = flags & DECSET_BIT_ORIGIN_MODE != 0;
+            let (eff_top, eff_bottom, eff_left, eff_right) = if origin {
+                (top as i64, bottom as i64, left as i64, right as i64)
+            } else {
+                (0, rows, 0, cols)
+            };
+            match (*ra, *ca) {
+                (parser::CURSOR_KEEP, parser::CURSOR_KEEP) => return false,
+                // CHA: setCursorCol(min(max(1, arg), mColumns) - 1) with arg-1 == ca.
+                (parser::CURSOR_KEEP, ca) => (row, (ca as i64).min(cols - 1).max(0), false, true),
+                // VPA: setCursorRow(min(max(1, arg), mRows) - 1) with arg-1 == ra.
+                (ra, parser::CURSOR_KEEP) => ((ra as i64).min(rows - 1).max(0), col, true, false),
+                (ra, ca) => {
+                    // setCursorPosition(ca, ra), then setCursorRowCol's clamp.
+                    let (ra, ca) = (ra as i64, ca as i64);
+                    let new_row = eff_top
+                        .max((eff_top + ra).min(eff_bottom - 1))
+                        .clamp(0, rows - 1);
+                    let new_col = eff_left
+                        .max((eff_left + ca).min(eff_right - 1))
+                        .clamp(0, cols - 1);
+                    (new_row, new_col, true, true)
+                }
+            }
+        }
+        _ => return false,
+    };
+    if write_row {
+        set_i(env, emu, ids.cursor_row, new_row as i32);
+        st.row = new_row as i32;
+    }
+    if write_col {
+        set_i(env, emu, ids.cursor_col, new_col as i32);
+        st.col = new_col as i32;
+    }
+    set_z(env, emu, ids.about, false);
+    st.about = false;
+    st.left = left;
+    st.right = right;
+    st.top = top;
+    st.bottom = bottom;
+    st.emu_rows = rows as i32;
+    st.emu_cols = cols as i32;
+    st.margins_loaded = true;
+    true
+}
+
+/// Applies one erase CSI (ED/EL) exactly as `doCsi` + `blockClear` would:
+/// `mScreen.blockSet(..., ' ', getStyle())` per rectangle (Java allocates rows
+/// and clears line-wrap flags itself), then the pending-wrap clear. All
+/// rectangles are validated against the buffer dimensions before the first
+/// call, so an out-of-range cursor delegates instead of throwing mid-erase;
+/// a failed `blockSet` call clears its exception and returns `false`, which
+/// re-delegates the (idempotent) erase whole.
+fn apply_erase(
+    env: &mut JNIEnv,
+    emu: &JObject,
+    ids: &Ids,
+    st: &mut RunState,
+    display: bool,
+    arg: i32,
+) -> bool {
+    if display && arg == 3 {
+        // ED 3: delete the scrollback transcript off the main buffer.
+        let Some(main) = get_o(env, emu, ids.main_buffer) else {
+            return false;
+        };
+        // SAFETY: `ids.clear_transcript` is TerminalBuffer.clearTranscript()V.
+        let r = unsafe {
+            env.call_method_unchecked(
+                &main,
+                ids.clear_transcript,
+                ReturnType::Primitive(Primitive::Void),
+                &[],
+            )
+        };
+        let _ = env.delete_local_ref(main);
+        if r.is_err() {
+            let _ = env.exception_clear();
+            return false;
+        }
+        set_z(env, emu, ids.about, false);
+        st.about = false;
+        return true;
+    }
+    if arg < 0 || (!display && arg > 2) || (display && arg > 3) {
+        return false; // Java: unknownSequence, no state change (delegate).
+    }
+    if !ensure_style(env, emu, ids, st) {
+        return false;
+    }
+    let (Some(row), Some(col), Some(rows), Some(cols)) = (
+        get_i(env, emu, ids.cursor_row),
+        get_i(env, emu, ids.cursor_col),
+        get_i(env, emu, ids.emu_rows),
+        get_i(env, emu, ids.emu_cols),
+    ) else {
+        return false;
+    };
+    if rows <= 0 || cols <= 0 {
+        return false;
+    }
+    let Some(screen) = get_o(env, emu, ids.screen) else {
+        return false;
+    };
+    let (Some(buf_rows), Some(buf_cols)) = (
+        get_i(env, &screen, ids.buf_rows),
+        get_i(env, &screen, ids.buf_cols),
+    ) else {
+        let _ = env.delete_local_ref(screen);
+        return false;
+    };
+    let (row, col, rows, cols) = (row as i64, col as i64, rows as i64, cols as i64);
+    // Rectangles (sx, sy, w, h) per doCsi's blockClear calls.
+    let rects: &[(i64, i64, i64, i64)] = match (display, arg) {
+        (true, 0) => &[
+            (col, row, cols - col, 1),
+            (0, row + 1, cols, rows - (row + 1)),
+        ],
+        (true, 1) => &[(0, 0, cols, row), (0, row, col + 1, 1)],
+        (true, 2) => &[(0, 0, cols, rows)],
+        (false, 0) => &[(col, row, cols - col, 1)],
+        (false, 1) => &[(0, row, col + 1, 1)],
+        (false, 2) => &[(0, row, cols, 1)],
+        _ => unreachable!("arg range checked above"),
+    };
+    let valid = rects.iter().all(|&(sx, sy, w, h)| {
+        sx >= 0
+            && sy >= 0
+            && w >= 0
+            && h >= 0
+            && sx + w <= buf_cols as i64
+            && sy + h <= buf_rows as i64
+    });
+    if !valid {
+        let _ = env.delete_local_ref(screen);
+        return false;
+    }
+    let style = parser::encode_style(st.fore, st.back, st.effect);
+    let mut ok = true;
+    for &(sx, sy, w, h) in rects {
+        if w == 0 || h == 0 {
+            continue; // blockSet over an empty rect changes nothing in Java.
+        }
+        // SAFETY: `ids.block_set` is TerminalBuffer.blockSet(IIIIIJ)V; the
+        // rect was validated above, `val`/`style` are a blank cell.
+        let r = unsafe {
+            env.call_method_unchecked(
+                &screen,
+                ids.block_set,
+                ReturnType::Primitive(Primitive::Void),
+                &[
+                    JValue::Int(sx as i32).as_jni(),
+                    JValue::Int(sy as i32).as_jni(),
+                    JValue::Int(w as i32).as_jni(),
+                    JValue::Int(h as i32).as_jni(),
+                    JValue::Int(b' ' as i32).as_jni(),
+                    JValue::Long(style).as_jni(),
+                ],
+            )
+        };
+        if r.is_err() {
+            let _ = env.exception_clear();
+            ok = false;
+            break;
+        }
+    }
+    let _ = env.delete_local_ref(screen);
+    if !ok {
+        return false;
+    }
+    set_z(env, emu, ids.about, false);
+    st.about = false;
+    st.row = row as i32;
+    st.col = col as i32;
+    true
+}
+
+/// Applies one semicolon-form SGR CSI: computes the new style fields with the
+/// pure `selectGraphicRendition` mirror and writes all four back, so the next
+/// delegated run's `getStyle()` (and any erase) sees them. `false` (delegate)
+/// when the current fields cannot be read.
+fn apply_sgr_csi(
+    env: &mut JNIEnv,
+    emu: &JObject,
+    ids: &Ids,
+    st: &mut RunState,
+    params: &[i32],
+) -> bool {
+    if !ensure_style(env, emu, ids, st) {
+        return false;
+    }
+    let mut state = parser::SgrState {
+        fore: st.fore,
+        back: st.back,
+        underline: st.underline,
+        effect: st.effect,
+    };
+    parser::apply_sgr(params, &mut state);
+    set_i(env, emu, ids.fore_color, state.fore);
+    set_i(env, emu, ids.back_color, state.back);
+    set_i(env, emu, ids.underline_color, state.underline);
+    set_i(env, emu, ids.effect, state.effect);
+    st.fore = state.fore;
+    st.back = state.back;
+    st.underline = state.underline;
+    st.effect = state.effect;
+    true
+}
+
+/// Applies one completed in-chunk CSI in Rust, writing exactly the Java fields
+/// `doCsi` would. Returns `false` for anything not reproduced exactly (the
+/// caller then delegates the whole byte range to Java and resyncs).
+fn apply_csi(
+    env: &mut JNIEnv,
+    emu: &JObject,
+    ids: &Ids,
+    st: &mut RunState,
+    op: parser::CsiOp,
+) -> bool {
+    match op {
+        parser::CsiOp::EraseInDisplay(arg) => apply_erase(env, emu, ids, st, true, arg),
+        parser::CsiOp::EraseInLine(arg) => apply_erase(env, emu, ids, st, false, arg),
+        parser::CsiOp::Sgr(params) => apply_sgr_csi(env, emu, ids, st, &params),
+        cursor => apply_cursor(env, emu, ids, st, &cursor),
+    }
+}
+
+/// One completed CSI found inside the chunk by the parser walk: byte range
+/// `[start, end)`, its decoded op (`None` = delegate whole), and the
+/// sub-parameter mask (only SGR consults it; see `nativeAppend`).
+struct CsiCandidate {
+    start: usize,
+    end: usize,
+    op: Option<parser::CsiOp>,
+    subparam_mask: u32,
+}
+
+/// Finds completed CSI sequences that start and complete within this chunk,
+/// by walking the chunk with an `EscapeParser` synced exactly like
+/// `scan_segments`. A sequence already open at chunk entry never becomes a
+/// candidate (chunk rule: it delegates whole), and an ESC restart inside a
+/// sequence re-anchors the candidate at the new ESC.
+fn find_csi_candidates(
+    data: &[u8],
+    java_state: u8,
+    utf8_to_follow: u8,
+    dcs_esc_pending: bool,
+) -> Vec<CsiCandidate> {
+    let mut parser = parser::EscapeParser::new();
+    let synced = if java_state == parser::ESC_DCS && dcs_esc_pending {
+        parser::DCS_ESC_PENDING
+    } else {
+        java_state
+    };
+    parser.sync(synced, utf8_to_follow);
+    let mut seq_start: Option<usize> = None;
+    let mut bracket_seen = false;
+    let mut out: Vec<CsiCandidate> = Vec::new();
+    for (i, &b) in data.iter().enumerate() {
+        let before = parser.state;
+        let feed = parser.feed(b);
+        if b == 0x1B && parser.state == parser::ESC {
+            // Fresh escape (from ground, or an ESC restart of the previous one).
+            seq_start = Some(i);
+            bracket_seen = false;
+        } else if before == parser::ESC && parser.state == parser::ESC_CSI {
+            bracket_seen = true;
+        }
+        match feed {
+            parser::Feed::SequenceComplete => {
+                if bracket_seen {
+                    if let Some(start) = seq_start {
+                        let parsed = parser::parse_csi(&data[start..=i]);
+                        let op = parsed
+                            .as_ref()
+                            .and_then(|p| parser::csi_op(p.final_byte, p.private, &p.params));
+                        out.push(CsiCandidate {
+                            start,
+                            end: i + 1,
+                            op,
+                            subparam_mask: parsed.map(|p| p.subparam_mask).unwrap_or(0),
+                        });
+                    }
+                }
+                seq_start = None;
+                bracket_seen = false;
+            }
+            parser::Feed::SequenceAborted => {
+                seq_start = None;
+                bracket_seen = false;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Delegates one byte range to Java through a single-segment `applySegments`
+/// call on a copy (the original array may not be started from: `applySegments`
+/// always begins at offset 0). Returns `false` on any JNI failure.
+fn apply_segments_copy(
+    env: &mut JNIEnv,
+    emu: &JObject,
+    apply_id: JMethodID,
+    bytes: &[u8],
+    segment: i32,
+) -> bool {
+    let Ok(arr) = env.new_byte_array(bytes.len() as i32) else {
+        return false;
+    };
+    let jbytes: Vec<i8> = bytes.iter().map(|b| *b as i8).collect();
+    if env.set_byte_array_region(&arr, 0, &jbytes).is_err() {
+        let _ = env.delete_local_ref(arr);
+        return false;
+    }
+    let seg_array = match env.new_int_array(1) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = env.delete_local_ref(arr);
+            return false;
+        }
+    };
+    if env.set_int_array_region(&seg_array, 0, &[segment]).is_err() {
+        let _ = env.delete_local_ref(arr);
+        let _ = env.delete_local_ref(seg_array);
+        return false;
+    }
+    // SAFETY: `apply_id` is applySegments(byte[], int[]) of this class, and the
+    // arguments match its signature.
+    let r = unsafe {
+        env.call_method_unchecked(
+            emu,
+            apply_id,
+            ReturnType::Primitive(Primitive::Void),
+            &[
+                JValue::Object(&arr).as_jni(),
+                JValue::Object(&seg_array).as_jni(),
+            ],
+        )
+    };
+    let _ = env.delete_local_ref(arr);
+    let _ = env.delete_local_ref(seg_array);
+    r.is_ok()
 }
 
 /// Writes the mirrored cursor (and any pending inline-scroll fields) back to Java so a
@@ -1824,5 +2370,37 @@ mod tests {
         // Horizontal margins must go through Java.
         assert!(!scroll_safe(&RunState { right: 40, ..full }));
         assert!(!scroll_safe(&RunState { left: 1, ..full }));
+    }
+
+    // --- Completed in-chunk CSI candidates (Task 3) ---
+
+    fn candidates_of(data: &[u8]) -> Vec<(usize, usize)> {
+        find_csi_candidates(data, parser::ESC_NONE, 0, false)
+            .iter()
+            .map(|c| (c.start, c.end))
+            .collect()
+    }
+
+    #[test]
+    fn csi_candidate_starts_and_completes_in_chunk() {
+        assert_eq!(candidates_of(b"a\x1b[31mb"), vec![(1, 6)]);
+        assert_eq!(candidates_of(b"\x1b[2J\x1b[K"), vec![(0, 4), (4, 7)]);
+        // An ESC restart inside a CSI: only the restarted sequence is a candidate.
+        assert_eq!(candidates_of(b"\x1b[3\x1b[4m"), vec![(3, 7)]);
+    }
+
+    #[test]
+    fn csi_candidate_excludes_spanning_and_started_before() {
+        // Incomplete in this chunk: no candidate.
+        assert!(candidates_of(b"\x1b[31").is_empty());
+        // Started before this chunk (synced mid-CSI): not eligible (chunk rule).
+        assert!(find_csi_candidates(b"31mX", parser::ESC_CSI, 0, false).is_empty());
+        // Aborted by CAN: not a completed candidate.
+        assert!(candidates_of(b"\x1b[3\x18").is_empty());
+        // A private-mode sequence is still located as a candidate (op is None,
+        // so the caller delegates it whole to Java).
+        let cands = find_csi_candidates(b"\x1b[?25h", parser::ESC_NONE, 0, false);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].op, None);
     }
 }
