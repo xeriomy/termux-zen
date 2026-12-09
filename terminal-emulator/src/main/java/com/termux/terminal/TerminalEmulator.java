@@ -784,8 +784,9 @@ public final class TerminalEmulator {
             for (int i = offset; i < payloadEnd; i++)
                 mTerminalControlArgs.append((char) (data[i] & 0xFF));
             // The per-codepoint path calls this after every collect while
-            // `mOscType == -1`; a single call over the collected args lands
-            // on the same value (and the same OSC 52 max-length enlargement).
+            // `mOscType == -1`; the bulk gate rejects the OSC 52/1337
+            // classes whose enlargement side effects depend on that timing,
+            // so this single call lands on the same value with none of them.
             setOscTypeVariables();
             doOsc(belTerminator ? "\007" : "\033\\");
             clearOscTypeVariables();
@@ -799,31 +800,61 @@ public final class TerminalEmulator {
     /**
      * Whether the payload bytes are exactly the code points `receiveOsc` /
      * `receiveOscEsc` would collect, within the default args length (the
-     * per-codepoint overflow finish must not trigger), and not the guarded
-     * fast-path `1337;` prefix (Rust never sends those; replayed
-     * per-codepoint here if one arrives anyway).
+     * per-codepoint overflow finish must not trigger), and the collected
+     * initial value is not 52 or 1337. Those classes enlarge
+     * `mTerminalControlArgsMaxLength` (52) or engage the fast path (1337)
+     * from `setOscTypeVariables()`, which the per-codepoint path calls only
+     * after ordinary `receiveOsc` collects — never after `receiveOscEsc`
+     * collects — while bulk calls it once over the full args; the outcomes
+     * can differ (e.g. a `:` arriving only inside a stray-ESC pair), so
+     * they replay per-codepoint. The initial-value simulation below uses
+     * Java's exact int arithmetic over the collected chars (stray ESCs
+     * included as themselves) and rejects at the first `;` spelling 52 or
+     * 1337: a conservative superset of the reaching cases. (Rust also
+     * guards the exact `1337;` prefix; leading-zero forms reach here.)
      */
     private boolean isCleanOscPayload(byte[] data, int offset, int payloadEnd) {
         int collected = 0;
+        int initialValue = -1;
+        boolean initialPossible = true;
         for (int i = offset; i < payloadEnd; i++) {
             int b = data[i] & 0xFF;
+            // Collected chars of this step, fed to the initial-value
+            // simulation in order (a stray ESC collects ESC + following char).
+            int firstChar;
+            int secondChar = -1;
             if (b == 27) {
                 // Stray ESC: Java collects the ESC and the following char.
                 // (`ESC \` would be the ST terminator, never payload.)
                 if (i + 1 >= payloadEnd || !isCollectedStringAscii(data[i + 1] & 0xFF)
                     || data[i + 1] == '\\') return false;
+                firstChar = 27;
+                secondChar = data[i + 1] & 0xFF;
                 collected += 2;
                 i++;
             } else if (isCollectedStringAscii(b)) {
+                firstChar = b;
                 collected++;
             } else {
                 return false;
             }
+            if (initialPossible) {
+                for (int k = 0; k < 2; k++) {
+                    int c = (k == 0) ? firstChar : secondChar;
+                    if (c < 0 || !initialPossible) break;
+                    if (c == ';') {
+                        if (initialValue == 52 || initialValue == 1337) return false;
+                        initialPossible = false;
+                    } else if (c >= '0' && c <= '9') {
+                        initialValue = ((initialValue < 0) ? 0 : initialValue * 10) + (c - '0');
+                    } else {
+                        initialPossible = false;
+                    }
+                }
+            }
             if (collected > TERMINAL_CONTROL_ARGS__DEFAULT_MAX_LENGTH) return false;
         }
-        return !(payloadEnd - offset >= 5
-            && data[offset] == '1' && data[offset + 1] == '3' && data[offset + 2] == '3'
-            && data[offset + 3] == '7' && data[offset + 4] == ';');
+        return true;
     }
 
     /**
@@ -921,7 +952,8 @@ public final class TerminalEmulator {
      * Whether the payload bytes are exactly the code points `receiveApc` /
      * `receiveApcEsc` would collect (in APC every ASCII byte is collected,
      * including controls and stray ESC pairs), within the default args
-     * length. Non-ASCII bytes replay per-codepoint for UTF-8 assembly.
+     * length. Non-ASCII bytes — including the byte right after a stray
+     * ESC, which is collected too — replay per-codepoint for UTF-8 assembly.
      */
     private boolean isCleanApcPayload(byte[] data, int offset, int payloadEnd) {
         if (payloadEnd - offset > TERMINAL_CONTROL_ARGS__DEFAULT_MAX_LENGTH) return false;
@@ -932,6 +964,12 @@ public final class TerminalEmulator {
                 if (i + 1 >= payloadEnd) return false;
                 // (`ESC \` would be the ST terminator, never payload.)
                 if (data[i + 1] == '\\') return false;
+                // The byte after a stray ESC is collected too, so a
+                // non-ASCII byte there must reject bulk just like a loop-head
+                // byte: per-codepoint it starts UTF-8 assembly (and an
+                // interrupted character emits U+FFFD), it is not collected
+                // verbatim. (Signed byte < 0 means >= 0x80.)
+                if (data[i + 1] < 0) return false;
                 i++;
             }
         }

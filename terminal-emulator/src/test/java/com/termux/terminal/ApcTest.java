@@ -23,6 +23,29 @@ public class ApcTest extends TerminalTestCase {
         enterString("Y").assertLineIs(0, "Y           ");
     }
 
+    public void testApcPayloadEntryNonAsciiAfterStrayEsc() {
+        // ESC followed by a lone UTF-8 lead byte (0xC3) and then 'X': the
+        // per-codepoint path emits U+FFFD directly to the screen when 'X'
+        // interrupts the character, then collects ESC + 'X' as APC payload.
+        // The entry must land in the same screen/cursor/grounded state.
+        byte[] payload = new byte[] {27, (byte) 0xC3, 'X', 27, '\\'};
+        byte[] full = new byte[] {27, '_', 27, (byte) 0xC3, 'X', 27, '\\'};
+
+        // Oracle: the same wire bytes through append() (per-codepoint path).
+        withTerminalSized(4, 2);
+        mTerminal.append(full, full.length);
+        assertInvariants();
+        assertLinesAre("\uFFFD   ", "    ");
+        assertCursorAt(0, 1);
+
+        // Direct entry with the payload+terminator slice.
+        withTerminalSized(4, 2);
+        mTerminal.applyApcPayload(payload, 0, payload.length);
+        assertLinesAre("\uFFFD   ", "    ");
+        assertCursorAt(0, 1);
+        enterString("Y").assertLineIs(0, "\uFFFDY  ");
+    }
+
     public void testApcSplitMidStringEqualsUnsplit() {
         // Split delivery across append() chunks at every position (mid-string
         // and between the ST bytes) must equal the unsplit result.

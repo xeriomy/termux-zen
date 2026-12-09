@@ -159,6 +159,35 @@ public class OperatingSystemControlTest extends TerminalTestCase {
 		}
 	}
 
+	public void testOscPayloadEntryQueryResponseTerminators() {
+		// The entry must pass the right terminator form to `doOsc`: an OSC 10
+		// color query is answered echoing the terminator the query used, so
+		// swapping the BEL/ST arguments would change these bytes.
+		withTerminalSized(3, 3).enterString("\033]10;#ABCD00\007").assertColor(TextStyle.COLOR_INDEX_FOREGROUND, 0xFFABCD00);
+
+		byte[] belQuery = "10;?\007".getBytes(StandardCharsets.UTF_8);
+		mTerminal.applyOscPayload(belQuery, 0, belQuery.length);
+		assertEquals("\033]10;rgb:abab/cdcd/0000\007", mOutput.getOutputAndClear());
+
+		byte[] stQuery = "10;?\033\\".getBytes(StandardCharsets.UTF_8);
+		mTerminal.applyOscPayload(stQuery, 0, stQuery.length);
+		assertEquals("\033]10;rgb:abab/cdcd/0000\033\\", mOutput.getOutputAndClear());
+
+		enterString("X").assertLineIs(0, "X  ");
+	}
+
+	public void testOscPayloadEntryUtf8Title() {
+		// Non-ASCII (UTF-8) payload through the entry must decode exactly like
+		// the per-codepoint path (compare testSetTitle's \u00F1 case).
+		withTerminalSized(10, 10);
+		mOutput.titleChanges.clear();
+		byte[] payload = "0;Goodbye, \u00F1 world\007".getBytes(StandardCharsets.UTF_8);
+		mTerminal.applyOscPayload(payload, 0, payload.length);
+		assertEquals("Goodbye, \u00F1 world", mTerminal.getTitle());
+		assertEquals(1, mOutput.titleChanges.size());
+		enterString("X").assertLineIs(0, "X         ");
+	}
+
 	public void testOscTitleSplitAcrossChunksBelAndSt() throws Exception {
 		// Split delivery across append() chunks at every position (including
 		// both terminator positions) must equal the unsplit result.

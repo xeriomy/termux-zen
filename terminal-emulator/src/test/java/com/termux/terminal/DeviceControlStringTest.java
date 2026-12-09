@@ -54,6 +54,16 @@ public class DeviceControlStringTest extends TerminalTestCase {
 		enterString("B").assertLinesAre("AB ", "   ", "   ");
 	}
 
+	public void testDcsPayloadEntryDecrqss() {
+		// DECRQSS `$q"p` (conformance level) through the entry must answer
+		// exactly like the per-codepoint `doDcs` terminator branch.
+		withTerminalSized(3, 3);
+		byte[] payload = "$q\"p\033\\".getBytes(StandardCharsets.UTF_8);
+		mTerminal.applyDcsPayload(payload, 0, payload.length);
+		assertEquals("\033P1$r64;1\"p\033\\", mOutput.getOutputAndClear());
+		enterString("Z").assertLineIs(0, "Z  ");
+	}
+
 	public void testDcsSplitMidStringEqualsUnsplit() {
 		// Split delivery across append() chunks at every position (mid-string
 		// and between the ST bytes) must equal the unsplit result.
