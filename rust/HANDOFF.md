@@ -18,8 +18,8 @@ Where the port stands (2026-12-09, Phase 1 gate):
   only to verbatim-collected payloads within the 16384-char default args bound (OSC also
   rejects initial values 52/1337, DCS also rejects a sixel-setup `q`, APC also rejects any
   non-ASCII byte including after a stray ESC); bulk-rejected payloads replay per-codepoint
-  through `processByte` in the same single entry. 157/157 JVM tests pass in both modes
-  (146 baseline + 11 added in Tasks 2-4). Round 2 (ADR-014) added a ground-state ASCII fast
+  through `processByte` in the same single entry. 158/158 JVM tests pass in both modes
+  (146 baseline + 12 added in Tasks 2-4 and the grounded-trust fix). Round 2 (ADR-014) added a ground-state ASCII fast
   path in `EscapeParser::feed` and inline handling of breaks-only segments with nothing
   pending (`inline_breaks`: CR/LF/VT/FF in Rust, writer scroll machinery, remainder
   delegates); candidate ops are taken by ownership instead of cloned. Round 3 (ADR-016)
@@ -29,13 +29,15 @@ Where the port stands (2026-12-09, Phase 1 gate):
   and at chunk end), delegations invalidate + bulk-resync (re-fetching screen/lines, which
   catches alternate-buffer switches), and grounded candidates skip their re-reads under
   the lockstep conditions in ADR-016.
-- **Phase 1 gate: still FAILED (ADR-008, ADR-016/017)** - see Measured. ADR-017 supersedes ADR-016's grounded-trust argument with the sticky-bail fix (gate numbers unchanged). The Phase 1 performance
+- **Phase 1 gate: FAILED under ADR-008, exception accepted by explicit user decision
+  (ADR-019)** - see Measured. ADR-017 supersedes ADR-016's grounded-trust argument with the sticky-bail fix (gate numbers unchanged). The Phase 1 performance
   optimizations (ADR-013: one fused scan walk, batched zero-copy delegation, direct positive
   runs; ADR-014: parser ASCII fast path, inline breaks-only segments; ADR-016: chunk-scoped
   mirror, batched row sync-out, grounded trust) improved both workloads over ADR-012 and put
-  three of four rows at-or-above Java, but mixed@3000 still trails Java (0.97x), so the gate
-  fails again. The Rust path is left as committed (not disabled, not reverted); its
-  disposition is the ADR-009 checkpoint decision. No Phase 2 work has started.
+  plain above Java at both scales, but mixed@3000 still trails Java (0.960x controller-final),
+  so the gate fails under ADR-008. The user accepted this measured exception (ADR-019:
+  ADR-008 superseded only for this case; rationale plain-text speed + full escape coverage)
+  and Phase 1 merges as-is. No Phase 2 work has started.
 - **Measured** (EmuBench, release build, this aarch64 device, interleaved medians over 7 runs,
   alternating Java/Rust; exact invocation below). This table supersedes the ADR-014/015
   tables (mixed 1.02x/0.70x, plain 1.13x/1.07x at 300/3000 in ADR-014; controller rerun

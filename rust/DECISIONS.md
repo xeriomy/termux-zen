@@ -453,3 +453,24 @@ revert the Phase 1 line to the ADR-011 state (plain 1.17x / mixed ~1.0x at the A
 measurement) rather than merge a still-slower mixed steady state; the redesign commits stay
 on the branch unmerged as evidence. No Phase 2 work has started.
 
+## ADR-019: User accepts the Phase 1 gate exception (ADR-008 superseded for this measured case only)
+Status: accepted (2026-12-10); supersedes ADR-008 for this measured case only (ADR-018's
+recommendation superseded by explicit user decision; ADR-008 otherwise stands)
+Context: The user was presented the ADR-018 checkpoint result and explicitly picked: accept
+the measured exception and merge the processor as is, overriding ADR-008 for this phase.
+Measured case (controller-final, ADR-018): mixed@3000 Rust/Java 0.960x (Java 6.32 / Rust
+6.07 MB/s, consistent with 0.96-0.97x in three final-code sessions), plain@300 1.22x and
+plain@3000 1.28x; correctness cargo 56/56 and JVM 158/158 in both modes. Mixed@300 is
+session-dependent (0.73x-1.34x across sessions; short-run variance).
+Decision: ADR-008's "ship only if not slower" is superseded **only** for this measured
+Phase 1 case with these numbers. Rationale: plain-text speed gains (1.22x/1.28x) plus full
+escape-sequence coverage in Rust (parser, native CSI families, batched string sequences,
+chunk-scoped mirror) are worth a narrow, measured mixed steady-state deficit (0.960x at
+3000-scale) that two optimization rounds and a redesign narrowed from 0.47x. This exception
+does not loosen ADR-008 for later phases: Phase 2+/further phases are again judged
+not-slower on their own measurements, and this case must not be cited as a general
+precedent that a slower mixed gate passes.
+Consequences: Phase 1 merges to master as-is at this tip. The kill switch
+(`-Dtermux.terminal.core=java`) remains the escape hatch for the mixed deficit in the field.
+ADR-012..018 records stand unedited.
+
