@@ -138,6 +138,17 @@ impl EscapeParser {
     /// Feeds one byte, mirroring `processByte` (UTF-8 assembly) and then
     /// `processCodePoint` (escape-state dispatch) for state purposes.
     pub fn feed(&mut self, b: u8) -> Feed {
+        // Ground-state ASCII fast path: with no escape state and no pending
+        // UTF-8 character, every byte below 0x80 except ESC already returns
+        // `Ground` with the state untouched in the full dispatch below —
+        // printables and DEL take `dispatch_default`'s `ESC_NONE` arm, the C0
+        // intercepts (NUL/BEL/BS/HT/LF/VT/FF/CR/SO/SI) take `unchanged()`,
+        // and CAN/SUB in the ground state are no-ops. ESC is the only ground
+        // byte that changes state (`go_to(ESC)`), so it stays on the slow
+        // path, as do all bytes >= 0x80 (UTF-8 assembly / replacement char).
+        if self.state == ESC_NONE && self.utf8_to_follow == 0 && b != 0x1B && b < 0x80 {
+            return Feed::Ground;
+        }
         if self.utf8_to_follow > 0 {
             if b & 0xC0 == 0x80 {
                 if !self.utf8_unknown {
@@ -746,6 +757,49 @@ mod tests {
         assert_eq!(ESC_APC__ESC, 21);
         assert_eq!(ESC_CSI_UNSUPPORTED_PARAMETER_BYTE, 22);
         assert_eq!(ESC_CSI_UNSUPPORTED_INTERMEDIATE_BYTE, 23);
+    }
+
+    #[test]
+    fn ground_ascii_fast_path() {
+        // Every non-ESC ASCII byte from the ground state (no UTF-8 pending) is
+        // `Ground` with both fields unchanged; ESC still starts a sequence.
+        for b in 0u8..0x80 {
+            let mut p = EscapeParser::new();
+            let feed = p.feed(b);
+            if b == 0x1B {
+                assert_eq!(feed, InSequence, "ESC must leave the ground state");
+                assert_eq!(p.state, ESC);
+            } else {
+                assert_eq!(feed, Ground, "byte {b:#04x} must feed as Ground");
+                assert_eq!(
+                    (p.state, p.utf8_to_follow),
+                    (ESC_NONE, 0),
+                    "byte {b:#04x} must not change state"
+                );
+            }
+        }
+        // The fast path also holds after a sync into the ground state, and
+        // must not fire while a UTF-8 character is pending or a sequence is
+        // open (both stay on the ordinary dispatch).
+        let mut p = EscapeParser::new();
+        p.sync(ESC_NONE, 0);
+        assert_eq!(p.feed(b'a'), Ground);
+        p.sync(ESC_NONE, 1);
+        assert_eq!(
+            p.feed(b'a'),
+            Ground,
+            "dropped partial char reprocesses grounded"
+        );
+        assert_eq!(p.utf8_to_follow, 0);
+        let mut p = EscapeParser::new();
+        for &bb in b"\x1b[" {
+            p.feed(bb);
+        }
+        assert_eq!(
+            p.feed(b'3'),
+            InSequence,
+            "CSI bytes must not take the fast path"
+        );
     }
 
     #[test]
