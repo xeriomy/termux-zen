@@ -408,7 +408,9 @@ The same workflow's application-build jobs (the former `Build` workflow):
   `zen-x86_64` and `zen-x86`.
 - `lint`: `:app:lintDebug` in its own job, so a lint failure cannot suppress emulator
   evidence. Artifact: `lint-report`.
-- `emulator-smoke` (API 34 x86_64, KVM enabled via `sudo chmod 0666 /dev/kvm`): fresh
+- `emulator-smoke` (API 34 x86_64, KVM enabled via `sudo chmod 0666 /dev/kvm`;
+  **manual-only: runs only on `workflow_dispatch`**, still gated on the `apk` job's
+  `apk_built` output): fresh
   install → first launch/bootstrap → terminal command with zero plugins → Settings →
   Plugins → hub empty state → Get plugins (bundled + not-configured catalog) → install
   Dev Terminal via the confirmation dialog → registry check → detail screen shows the merged

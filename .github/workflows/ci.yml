@@ -176,7 +176,11 @@ jobs:
   emulator-smoke:
     name: Emulator smoke (API 34, x86_64)
     needs: apk
-    if: ${{ !cancelled() && needs.apk.outputs.apk_built == 'true' }}
+    # Manual-only by user decision (2026-12-10): the smoke job keeps its
+    # needs/apk_built semantics but runs only on workflow_dispatch, so its
+    # emulator-boot/bootstrap wall time and flake surface are not paid on
+    # every push/PR. The job body and scripts/emulator-smoke.sh are unchanged.
+    if: ${{ github.event_name == 'workflow_dispatch' && !cancelled() && needs.apk.outputs.apk_built == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
