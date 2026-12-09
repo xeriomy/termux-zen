@@ -655,7 +655,7 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
     // Inside negative segments, completed in-chunk CSI sequences with a decoded
     // op are applied natively when Java is grounded at their start; everything
     // else delegates byte-exact through the pending-region batching above.
-    let (segments, candidates, string_candidates) =
+    let (segments, mut candidates, string_candidates) =
         scan_chunk(&data, java_state, utf8_to_follow, dcs_esc_pending);
 
     let mut st = RunState::default();
@@ -674,32 +674,62 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
             // can take leading breaks (it handles CR/LF anywhere, and its
             // scroll case delegates per byte when it cannot scroll
             // inline), and delegating the prefix matches the combined
-            // Java pre-loop + nativeRunCells behaviour byte-for-byte —
-            // but a breaks-only segment (e.g. the CRLF between two SGRs
-            // in escape-heavy output) would otherwise pay a full
-            // run-writer entry (screen fetch, state reads, scroll
-            // precheck) for a couple of bytes Java handles in place; the
-            // Java pre-loop exists because those breaks are "cheaper here
-            // than a native call". The prefix appends contiguously to any
-            // pending delegated bytes and flushes with them below.
-            // Mid-run breaks still go to the writer with the remainder.
+            // Java pre-loop + nativeRunCells behaviour byte-for-byte.
+            // The one exception is a breaks-only segment with nothing
+            // pending (e.g. the CRLF between two SGRs in escape-heavy
+            // output), which `inline_breaks` handles in Rust below:
+            // delegating it would force a full `applySegments` flush at
+            // the next candidate evaluation, one Java entry per line.
+            // The prefix otherwise appends contiguously to any pending
+            // delegated bytes and flushes with them below. Mid-run breaks
+            // still go to the writer with the remainder.
             let mut lead = 0usize;
             while lead < run_len && matches!(data[run_start + lead], b'\r' | b'\n' | 0x0B | 0x0C) {
                 lead += 1;
             }
             if lead > 0 {
-                if let Err(fail) = append_pending(
-                    &mut env,
-                    &emulator,
-                    apply_id,
-                    &buffer,
-                    &mut pending,
-                    &mut st,
-                    &mut started,
-                    run_start,
-                    lead as i32,
-                ) {
-                    return delegate_fail_return(&mut env, fail, started);
+                // Breaks-only segment with nothing pending (the CRLF between
+                // two escapes in escape-heavy output): handle the breaks
+                // inline in Rust. Delegating them would append them to the
+                // pending region only for the next candidate evaluation to
+                // flush them through a full `applySegments` call — one Java
+                // entry per line. `inline_breaks` stops at the first byte it
+                // cannot reproduce exactly; only the unconsumed remainder
+                // delegates, exactly as today. Leading-break prefixes of
+                // longer runs keep the delegation above this round.
+                let mut handled = 0usize;
+                if pending.is_empty() && lead == run_len {
+                    handled = inline_breaks(
+                        &mut env,
+                        &emulator,
+                        &ids,
+                        &mut st,
+                        &data[run_start..run_start + lead],
+                    );
+                    // A failed scroll blanking leaves its exception pending;
+                    // as after a direct run, propagate it (return 1) instead
+                    // of calling Java further.
+                    if env.exception_check().unwrap_or(true) {
+                        return 1;
+                    }
+                    if handled > 0 {
+                        started = true;
+                    }
+                }
+                if handled < lead {
+                    if let Err(fail) = append_pending(
+                        &mut env,
+                        &emulator,
+                        apply_id,
+                        &buffer,
+                        &mut pending,
+                        &mut st,
+                        &mut started,
+                        run_start + handled,
+                        (lead - handled) as i32,
+                    ) {
+                        return delegate_fail_return(&mut env, fail, started);
+                    }
                 }
                 pos += lead;
                 if lead == run_len {
@@ -954,11 +984,12 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
                     && get_b(&mut env, &emulator, ids.utf8_to_follow)
                         .map(|u| u == 0)
                         .unwrap_or(false);
-                grounded
-                    && cand
-                        .op
-                        .clone()
-                        .is_some_and(|op| apply_csi(&mut env, &emulator, &ids, &mut st, op))
+                // Take ownership of the op instead of cloning it: the
+                // candidate is consumed by this evaluation either way
+                // (`cand_idx` advances below), and cloning a SGR parameter
+                // list per evaluation is a wasted allocation.
+                let op = candidates[cand_idx].op.take();
+                grounded && op.is_some_and(|op| apply_csi(&mut env, &emulator, &ids, &mut st, op))
             };
             if applied {
                 started = true;
@@ -2029,6 +2060,199 @@ fn flush_cursor(
         set_i(env, screen, ids.first_row, st.first_row);
         set_i(env, screen, ids.active_transcript, st.active_transcript);
         st.scroll_dirty = false;
+    }
+}
+
+/// Handles one breaks-only positive segment (CR/LF/VT/FF only) inline, reproducing
+/// ground-state `processCodePoint` for those bytes exactly as the run writer's
+/// break handling does — CR: `setCursorCol(mLeftMargin)`; LF/VT/FF:
+/// `doLinefeed` (`setCursorRow` clears the pending-wrap flag; `ScrollThenRow`
+/// goes through the writer's inline scroll) — without a writer entry (no
+/// screen/row fetch unless a scroll actually happens) and without a Java
+/// `applySegments` flush.
+///
+/// The dispatch mirror (`st`) may be stale here (it is only refreshed at
+/// flushes and lazy ensures), so cursor row/column and `mAboutToAutoWrap` are
+/// read fresh from Java on entry and each margin the bytes need is read
+/// strictly before use; any failed read, an unsafe scroll (scroll region,
+/// horizontal margins, dimension mismatch, unallocated or bitmap-carrying
+/// blank row — exactly the writer's delegate cases) or a non-break byte stops
+/// the loop. Bytes already consumed stay consumed (their Java fields were
+/// written back per byte, and a scroll's fields via `flush_cursor` exactly as
+/// the writer does), and the caller delegates the unconsumed remainder through
+/// the pending region, so even a mid-segment stop is byte-exact. A failed
+/// blank-row clear counts the byte consumed and stops with the exception
+/// pending for the caller, mirroring the writer. `mLastEmittedCodePoint` is
+/// not touched: Java's CR/LF handling never writes it, and the writer only
+/// flushes it to preserve a preceding printable's mark across a delegate.
+///
+/// Known accepted delta, shared with ADR-011 mid-run breaks in the writer:
+/// the per-break `doTerminalBitmapsGC` that `applySegments` runs once per
+/// call is skipped for the inlined bytes.
+///
+/// Returns the number of leading bytes consumed (0..=breaks.len()).
+fn inline_breaks<'local>(
+    env: &mut JNIEnv<'local>,
+    emu: &JObject<'local>,
+    ids: &Ids,
+    st: &mut RunState,
+    breaks: &[u8],
+) -> usize {
+    let (Some(row), Some(col), Some(about)) = (
+        get_i(env, emu, ids.cursor_row),
+        get_i(env, emu, ids.cursor_col),
+        get_z(env, emu, ids.about),
+    ) else {
+        clear_pending_exception(env);
+        return 0;
+    };
+    st.row = row;
+    st.col = col;
+    st.about = about;
+    let mut fetched: Option<(JObject<'local>, JObjectArray<'local>)> = None;
+    let mut consumed = 0usize;
+    for &b in breaks {
+        match b {
+            b'\r' => {
+                let Some(left) = get_i(env, emu, ids.left) else {
+                    clear_pending_exception(env);
+                    break;
+                };
+                // Ground-state CR: setCursorCol(mLeftMargin), clearing the wrap flag.
+                st.left = left;
+                st.col = left;
+                st.about = false;
+                set_i(env, emu, ids.cursor_col, left);
+                set_z(env, emu, ids.about, false);
+                consumed += 1;
+            }
+            b'\n' | 0x0B | 0x0C => {
+                let (Some(bottom), Some(emu_rows)) =
+                    (get_i(env, emu, ids.bottom), get_i(env, emu, ids.emu_rows))
+                else {
+                    clear_pending_exception(env);
+                    break;
+                };
+                st.bottom = bottom;
+                st.emu_rows = emu_rows;
+                match linefeed_action(st.row, emu_rows, bottom) {
+                    Linefeed::MoveRow(new_row) => {
+                        st.row = new_row;
+                        st.about = false;
+                        set_i(env, emu, ids.cursor_row, new_row);
+                        set_z(env, emu, ids.about, false);
+                        consumed += 1;
+                    }
+                    Linefeed::Nothing => {
+                        // Below the region on the last row: Java does nothing.
+                        consumed += 1;
+                    }
+                    Linefeed::ScrollThenRow(new_row) => {
+                        if !ensure_style(env, emu, ids, st) {
+                            clear_pending_exception(env);
+                            break;
+                        }
+                        let style = parser::encode_style(st.fore, st.back, st.effect);
+                        if fetched.is_none() {
+                            let Some(screen) = get_o(env, emu, ids.screen) else {
+                                clear_pending_exception(env);
+                                break;
+                            };
+                            match get_o(env, &screen, ids.lines) {
+                                Some(lines_obj) => {
+                                    fetched = Some((screen, JObjectArray::from(lines_obj)));
+                                }
+                                None => {
+                                    let _ = env.delete_local_ref(screen);
+                                    clear_pending_exception(env);
+                                    break;
+                                }
+                            }
+                        }
+                        let (screen, lines) = fetched.as_ref().expect("just fetched");
+                        // The dispatch mirror may never have loaded the
+                        // buffer/scroll fields (`scroll_precheck`'s
+                        // `scroll_safe` needs them, and its lazy ensures
+                        // fall back to stale zeroes), and a delegated flush
+                        // since the last load may have scrolled in Java, so
+                        // read the whole scroll group strictly and fresh
+                        // (`bottom`/`emu_rows` were read above for this
+                        // byte). Any failed read delegates this byte.
+                        let (
+                            Some(left),
+                            Some(top),
+                            Some(right),
+                            Some(cols),
+                            Some(total_rows),
+                            Some(buf_rows),
+                            Some(buf_cols),
+                            Some(first_row),
+                            Some(scroll_counter),
+                            Some(active_transcript),
+                        ) = (
+                            get_i(env, emu, ids.left),
+                            get_i(env, emu, ids.top),
+                            get_i(env, emu, ids.right),
+                            get_i(env, emu, ids.emu_cols),
+                            get_i(env, screen, ids.total_rows),
+                            get_i(env, screen, ids.buf_rows),
+                            get_i(env, screen, ids.buf_cols),
+                            get_i(env, screen, ids.first_row),
+                            get_i(env, emu, ids.scroll_counter),
+                            get_i(env, screen, ids.active_transcript),
+                        )
+                        else {
+                            clear_pending_exception(env);
+                            break;
+                        };
+                        st.left = left;
+                        st.top = top;
+                        st.right = right;
+                        st.emu_cols = cols;
+                        st.total_rows = total_rows;
+                        st.buf_rows = buf_rows;
+                        st.buf_cols = buf_cols;
+                        st.first_row = first_row;
+                        st.scroll_counter = scroll_counter;
+                        st.active_transcript = active_transcript;
+                        st.margins_loaded = true;
+                        st.buf_dims_loaded = true;
+                        st.counters_loaded = true;
+                        let Some((blank_obj, new_first)) =
+                            scroll_precheck(env, emu, screen, lines, ids, st)
+                        else {
+                            clear_pending_exception(env);
+                            break;
+                        };
+                        let ok = apply_scroll(env, ids, st, &blank_obj, new_first, style);
+                        st.row = new_row;
+                        st.about = false;
+                        flush_cursor(env, emu, screen, ids, st, None);
+                        let _ = env.delete_local_ref(blank_obj);
+                        consumed += 1;
+                        if !ok {
+                            // The scroll is applied; consume this byte rather than
+                            // redo it, and stop with the exception pending.
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    if let Some((screen, lines)) = fetched {
+        let _ = env.delete_local_ref(lines);
+        let _ = env.delete_local_ref(screen);
+    }
+    consumed
+}
+
+/// Clears a pending exception left by a failed field/method read, so the
+/// caller can fall back to delegating the byte(s) to Java untouched.
+fn clear_pending_exception(env: &mut JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
     }
 }
 
