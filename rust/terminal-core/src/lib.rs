@@ -720,6 +720,28 @@ fn native_append_inner<'local>(
         if seg > 0 {
             let run_len = seg as usize;
             let run_start = pos;
+            // Sticky bail (ADR-017): once a resync has reported Java
+            // in-sequence against the walk's grounded belief, nothing in
+            // this chunk is applied natively again — delegate whole
+            // (exactly once, through the pending region).
+            if ctx.st.bail_to_delegation {
+                if let Err(fail) = append_pending(
+                    env,
+                    emulator,
+                    apply_id,
+                    buffer,
+                    ids,
+                    &mut pending,
+                    ctx,
+                    &mut started,
+                    run_start,
+                    seg,
+                ) {
+                    return delegate_fail_return(env, emulator, ids, ctx, fail, started);
+                }
+                pos += run_len;
+                continue;
+            }
             // Leading-break prefix: delegate it exactly as Java's
             // applySegments pre-loop processes it (processCodePoint per
             // break) instead of handing it to the run writer. The writer
@@ -872,6 +894,25 @@ fn native_append_inner<'local>(
         let seg_end = pos + (-seg) as usize;
         let mut cur = pos;
         while cur < seg_end {
+            // Sticky bail (ADR-017): delegate the rest of this segment
+            // whole instead of evaluating any candidate natively.
+            if ctx.st.bail_to_delegation {
+                if let Err(fail) = append_pending(
+                    env,
+                    emulator,
+                    apply_id,
+                    buffer,
+                    ids,
+                    &mut pending,
+                    ctx,
+                    &mut started,
+                    cur,
+                    -((seg_end - cur) as i32),
+                ) {
+                    return delegate_fail_return(env, emulator, ids, ctx, fail, started);
+                }
+                break;
+            }
             while cand_idx < candidates.len() && candidates[cand_idx].end <= cur {
                 cand_idx += 1;
             }
@@ -1408,6 +1449,13 @@ struct RunState {
     /// A Java delegation happened since the mirror was loaded: the next
     /// mirror need must bulk-resync from Java before use (ADR-016).
     needs_resync: bool,
+    /// Sticky bail (ADR-017): a resync reported Java in-sequence while the
+    /// walk believed grounded, so mirror trust is abandoned for the rest
+    /// of the chunk — no further native candidates, direct runs or inline
+    /// breaks; everything delegates through the pending region exactly
+    /// once. Set inside `resync_mirror` itself so no call site can discard
+    /// a `Some(false)` verdict; never cleared within a chunk.
+    bail_to_delegation: bool,
 }
 
 /// Entry read: only the fields every run needs. Margin, autowrap, buffer-dimension and
@@ -1534,6 +1582,9 @@ fn invalidate_all_scalars(st: &mut RunState) {
     st.last_emitted_dirty = false;
     st.scroll_dirty = false;
     st.needs_resync = true;
+    // `bail_to_delegation` deliberately survives invalidation: it is a
+    // sticky per-chunk verdict (ADR-017), cleared only by the next chunk's
+    // fresh context.
 }
 
 /// Full invalidation after a Java delegation at dispatch level: the row
@@ -1659,9 +1710,12 @@ fn bulk_load(env: &mut JNIEnv, emu: &JObject, ids: &Ids, ctx: &mut ChunkCtx) {
 /// Syncs out any dirty mirror updates, then bulk-reloads from Java,
 /// returning whether Java is grounded (escape state none, no UTF-8
 /// pending). `None` on a failed load (exception cleared, `needs_resync`
-/// stays set). Syncing first preserves Rust-applied updates that precede
-/// the reload; after a delegation they were already synced, so this is a
-/// no-op then.
+/// stays set). A `Some(false)` verdict sets the sticky
+/// `bail_to_delegation` flag (ADR-017) before returning — callers must
+/// still stop native application themselves, but they can no longer lose
+/// the verdict by checking only `is_none()`. Syncing first preserves
+/// Rust-applied updates that precede the reload; after a delegation they
+/// were already synced, so this is a no-op then.
 fn resync_mirror<'local>(
     env: &mut JNIEnv<'local>,
     emu: &JObject<'local>,
@@ -1713,6 +1767,16 @@ fn resync_mirror<'local>(
         return None;
     }
     ctx.st.needs_resync = false;
+    if !grounded {
+        // Sticky bail (ADR-017): Java is in-sequence at a point where the
+        // walk/dispatch may believe grounded (the parser does not track
+        // Java's 16384-char control-args overflow, after which payload
+        // bytes can re-enter a sequence in Java while the walk still
+        // treats them as string payload). Setting the flag here, inside
+        // the resync, makes the verdict impossible to discard at any
+        // call site: every later mirror consumer checks it and delegates.
+        ctx.st.bail_to_delegation = true;
+    }
     Some(grounded)
 }
 
@@ -1927,7 +1991,13 @@ fn apply_cursor<'local>(
     ctx: &mut ChunkCtx<'local>,
     op: &parser::CsiOp,
 ) -> bool {
+    if ctx.st.bail_to_delegation {
+        return false;
+    }
     if ctx.st.needs_resync && resync_mirror(env, emu, ids, ctx).is_none() {
+        return false;
+    }
+    if ctx.st.bail_to_delegation {
         return false;
     }
     if !ensure_cursor_group_strict(env, emu, ids, &mut ctx.st) {
@@ -2016,7 +2086,13 @@ fn apply_erase<'local>(
     display: bool,
     arg: i32,
 ) -> bool {
+    if ctx.st.bail_to_delegation {
+        return false;
+    }
     if ctx.st.needs_resync && resync_mirror(env, emu, ids, ctx).is_none() {
+        return false;
+    }
+    if ctx.st.bail_to_delegation {
         return false;
     }
     if display && arg == 3 {
@@ -2145,7 +2221,13 @@ fn apply_sgr_csi<'local>(
     ctx: &mut ChunkCtx<'local>,
     params: &[i32],
 ) -> bool {
+    if ctx.st.bail_to_delegation {
+        return false;
+    }
     if ctx.st.needs_resync && resync_mirror(env, emu, ids, ctx).is_none() {
+        return false;
+    }
+    if ctx.st.bail_to_delegation {
         return false;
     }
     if !ensure_style(env, emu, ids, &mut ctx.st) {
@@ -2491,6 +2573,19 @@ fn flush_pending(
     if pending.is_empty() {
         return Ok(());
     }
+    if ctx.st.bail_to_delegation {
+        // ADR-017: after a bail, positive pending segments must NOT go
+        // through Java's applySegments positive path (it would hand them
+        // to nativeRunCells, which prints them as ground text even while
+        // Java sits in a phantom sequence). Flip them to negative so the
+        // whole bail flush runs through Java's processByte loop, exactly
+        // the pure-Java outcome for the remaining bytes.
+        for s in pending.segs.iter_mut() {
+            if *s > 0 {
+                *s = -*s;
+            }
+        }
+    }
     sync_out(env, emu, ids, ctx);
     apply_segments_range(
         env,
@@ -2543,7 +2638,13 @@ fn direct_run_style<'local>(
     ids: &Ids,
     ctx: &mut ChunkCtx<'local>,
 ) -> Option<i64> {
+    if ctx.st.bail_to_delegation {
+        return None;
+    }
     if ctx.st.needs_resync && resync_mirror(env, emu, ids, ctx).is_none() {
+        return None;
+    }
+    if ctx.st.bail_to_delegation {
         return None;
     }
     if !ensure_style(env, emu, ids, &mut ctx.st) {
@@ -2612,7 +2713,13 @@ fn inline_breaks<'local>(
     ctx: &mut ChunkCtx<'local>,
     breaks: &[u8],
 ) -> usize {
+    if ctx.st.bail_to_delegation {
+        return 0;
+    }
     if ctx.st.needs_resync && resync_mirror(env, emu, ids, ctx).is_none() {
+        return 0;
+    }
+    if ctx.st.bail_to_delegation {
         return 0;
     }
     if !ensure_cursor_group_strict(env, emu, ids, &mut ctx.st) {
@@ -3171,7 +3278,13 @@ fn run_cells_inner<'local>(
     if len == 0 {
         return 0;
     }
+    if ctx.st.bail_to_delegation {
+        return 0;
+    }
     if ctx.st.needs_resync && resync_mirror(env, emu, ids, ctx).is_none() {
+        return 0;
+    }
+    if ctx.st.bail_to_delegation {
         return 0;
     }
     if ctx.st.total_rows <= 0 || ctx.st.right <= 1 {
@@ -3180,7 +3293,13 @@ fn run_cells_inner<'local>(
     let mut i = 0usize;
 
     'outer: while i < len {
+        if ctx.st.bail_to_delegation {
+            break;
+        }
         if ctx.st.needs_resync && resync_mirror(env, emu, ids, ctx).is_none() {
+            break;
+        }
+        if ctx.st.bail_to_delegation {
             break;
         }
         let b = bytes[i];

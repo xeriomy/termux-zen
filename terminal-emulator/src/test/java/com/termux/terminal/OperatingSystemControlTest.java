@@ -261,4 +261,38 @@ public class OperatingSystemControlTest extends TerminalTestCase {
 		assertEnteringStringGivesResponse("\033]10;?\033\\", "\033]10;rgb:abab/cdcd/0000\033\\");
 	}
 
+	/**
+	 * Regression (ADR-017): an OSC whose collected args overflow Java's
+	 * 16384-char limit mid-string in a later chunk makes Java
+	 * `finishSequence()` while the Rust walk still treats the bytes as OSC
+	 * payload. The tail `ESC [ 3 1` therefore re-enters a CSI in Java while
+	 * the walk stays grounded past the BEL; the first resync after the
+	 * flush must bail the rest of the chunk to delegation instead of
+	 * trusting the walk. Expected values are the pure-Java outcome
+	 * (derived under the kill switch): the overflow char is dropped, the
+	 * remaining a's print and scroll, `ESC[31` + BEL leave Java in a
+	 * phantom CSI, the digit bytes extend its parameters (not printed),
+	 * and `ESC[41m` then applies as a fresh SGR before `Q`.
+	 */
+	public void testOscControlArgsOverflowReentryBailsToDelegation() throws Exception {
+		withTerminalSized(20, 3);
+		StringBuilder sb = new StringBuilder();
+		sb.append("\033]0;");
+		for (int i = 0; i < 17000; i++)
+			sb.append('a');
+		sb.append("\033[31\00712345\033[41mQ");
+		byte[] stream = sb.toString().getBytes(StandardCharsets.UTF_8);
+		byte[] chunk = new byte[8192];
+		for (int off = 0; off < stream.length; off += chunk.length) {
+			int len = Math.min(chunk.length, stream.length - off);
+			System.arraycopy(stream, off, chunk, 0, len);
+			mTerminal.append(chunk, len);
+		}
+		assertLinesAre(
+			"aaaaaaaaaaaaaaaaaaaa",
+			"aaaaaaaaaaaaaaaaaaaa",
+			"aaaaaaaaaaaaaaaaaQ  ");
+		assertCursorAt(2, 18);
+	}
+
 }
