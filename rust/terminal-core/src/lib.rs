@@ -532,24 +532,21 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
     let mut st = RunState::default();
     let mut pos = 0usize;
     let mut cand_idx = 0usize;
-    // Until the first segment is applied or delegated, a delegation failure can
-    // still fall back to Java's byte loop for the whole chunk (return 0).
+    // Until the first segment is applied or delegated, a pre-call delegation
+    // failure can still fall back to Java's byte loop for the whole chunk
+    // (return 0); a call failure never may (see delegate_fail_action).
     let mut started = false;
     for &seg in &segments {
         if seg > 0 {
             let run_len = seg as usize;
-            if !apply_segments_copy(
+            if let Err(fail) = apply_segments_copy(
                 &mut env,
                 &emulator,
                 apply_id,
                 &data[pos..pos + run_len],
                 seg,
             ) {
-                if !started {
-                    let _ = env.exception_clear();
-                    return 0;
-                }
-                return 1;
+                return delegate_fail_return(&mut env, fail, started);
             }
             started = true;
             pos += run_len;
@@ -567,12 +564,10 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
                 .filter(|c| c.start >= cur && c.end <= seg_end);
             let Some(cand) = cand else {
                 let n = (seg_end - cur) as i32;
-                if !apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..seg_end], -n) {
-                    if !started {
-                        let _ = env.exception_clear();
-                        return 0;
-                    }
-                    return 1;
+                if let Err(fail) =
+                    apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..seg_end], -n)
+                {
+                    return delegate_fail_return(&mut env, fail, started);
                 }
                 started = true;
                 invalidate_csi_state(&mut st);
@@ -581,12 +576,10 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
             let (c_start, c_end) = (cand.start, cand.end);
             if c_start > cur {
                 let n = (c_start - cur) as i32;
-                if !apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..c_start], -n) {
-                    if !started {
-                        let _ = env.exception_clear();
-                        return 0;
-                    }
-                    return 1;
+                if let Err(fail) =
+                    apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..c_start], -n)
+                {
+                    return delegate_fail_return(&mut env, fail, started);
                 }
                 started = true;
                 invalidate_csi_state(&mut st);
@@ -616,12 +609,10 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
                 cur = c_end;
             } else {
                 let n = (c_end - cur) as i32;
-                if !apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..c_end], -n) {
-                    if !started {
-                        let _ = env.exception_clear();
-                        return 0;
-                    }
-                    return 1;
+                if let Err(fail) =
+                    apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..c_end], -n)
+                {
+                    return delegate_fail_return(&mut env, fail, started);
                 }
                 started = true;
                 invalidate_csi_state(&mut st);
@@ -1317,35 +1308,83 @@ fn find_csi_candidates(
     out
 }
 
+/// How delegating one byte range through `applySegments` failed. The two
+/// kinds must never be conflated: a pre-call failure applied nothing, while a
+/// call failure may already have processed a prefix of the segment before
+/// Java threw — replaying the chunk after the latter would double-apply it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyFail {
+    /// Byte-array allocation / set-region failed before Java ran anything.
+    PreCall,
+    /// The `applySegments` invocation itself errored (Java may be part-way).
+    CallFailed,
+}
+
+/// What `nativeAppend` does after a delegation copy fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DelegateFailAction {
+    /// Nothing was applied yet: return 0 so Java's byte loop owns the whole
+    /// chunk exactly once (any pending exception is cleared first).
+    FallBackToJavaLoop,
+    /// Something may already be applied: return 1 (handled here) and never
+    /// replay, exactly as the pre-change code treated a call error. Any
+    /// pending Java exception is left to propagate, also as before.
+    StopHandled,
+}
+
+/// Maps a copy failure to the `nativeAppend` action: whole-chunk fallback is
+/// only safe for a pre-call failure before anything was applied.
+fn delegate_fail_action(fail: CopyFail, started: bool) -> DelegateFailAction {
+    match fail {
+        CopyFail::CallFailed => DelegateFailAction::StopHandled,
+        CopyFail::PreCall if !started => DelegateFailAction::FallBackToJavaLoop,
+        CopyFail::PreCall => DelegateFailAction::StopHandled,
+    }
+}
+
+/// The `nativeAppend` return value for a failed delegation copy, clearing any
+/// pending exception only on the whole-chunk fallback path.
+fn delegate_fail_return(env: &mut JNIEnv, fail: CopyFail, started: bool) -> jboolean {
+    match delegate_fail_action(fail, started) {
+        DelegateFailAction::FallBackToJavaLoop => {
+            let _ = env.exception_clear();
+            0
+        }
+        DelegateFailAction::StopHandled => 1,
+    }
+}
+
 /// Delegates one byte range to Java through a single-segment `applySegments`
 /// call on a copy (the original array may not be started from: `applySegments`
-/// always begins at offset 0). Returns `false` on any JNI failure.
+/// always begins at offset 0). Failures are split by [`CopyFail`]: allocation
+/// and set-region failures are pre-call (Java ran nothing); only the
+/// invocation itself is a call failure.
 fn apply_segments_copy(
     env: &mut JNIEnv,
     emu: &JObject,
     apply_id: JMethodID,
     bytes: &[u8],
     segment: i32,
-) -> bool {
+) -> Result<(), CopyFail> {
     let Ok(arr) = env.new_byte_array(bytes.len() as i32) else {
-        return false;
+        return Err(CopyFail::PreCall);
     };
     let jbytes: Vec<i8> = bytes.iter().map(|b| *b as i8).collect();
     if env.set_byte_array_region(&arr, 0, &jbytes).is_err() {
         let _ = env.delete_local_ref(arr);
-        return false;
+        return Err(CopyFail::PreCall);
     }
     let seg_array = match env.new_int_array(1) {
         Ok(a) => a,
         Err(_) => {
             let _ = env.delete_local_ref(arr);
-            return false;
+            return Err(CopyFail::PreCall);
         }
     };
     if env.set_int_array_region(&seg_array, 0, &[segment]).is_err() {
         let _ = env.delete_local_ref(arr);
         let _ = env.delete_local_ref(seg_array);
-        return false;
+        return Err(CopyFail::PreCall);
     }
     // SAFETY: `apply_id` is applySegments(byte[], int[]) of this class, and the
     // arguments match its signature.
@@ -1362,7 +1401,10 @@ fn apply_segments_copy(
     };
     let _ = env.delete_local_ref(arr);
     let _ = env.delete_local_ref(seg_array);
-    r.is_ok()
+    // On call failure the exception stays pending and propagates exactly as
+    // the pre-change code left it (return 1, at-most-once); never cleared
+    // here, because Java may have applied a prefix of this segment already.
+    r.map(|_| ()).map_err(|_| CopyFail::CallFailed)
 }
 
 /// Writes the mirrored cursor (and any pending inline-scroll fields) back to Java so a
@@ -2387,6 +2429,32 @@ mod tests {
         assert_eq!(candidates_of(b"\x1b[2J\x1b[K"), vec![(0, 4), (4, 7)]);
         // An ESC restart inside a CSI: only the restarted sequence is a candidate.
         assert_eq!(candidates_of(b"\x1b[3\x1b[4m"), vec![(3, 7)]);
+    }
+
+    #[test]
+    fn delegation_failure_never_replays_applied_prefix() {
+        // (CopyFail, started) -> nativeAppend return value: 0 = Java byte loop
+        // replays the whole chunk, 1 = chunk handled here (never replay).
+        // Pre-call failure before anything was applied: safe to fall back (0).
+        assert_eq!(
+            delegate_fail_action(CopyFail::PreCall, false),
+            DelegateFailAction::FallBackToJavaLoop
+        );
+        // Pre-call failure after earlier segments were applied: never replay (1).
+        assert_eq!(
+            delegate_fail_action(CopyFail::PreCall, true),
+            DelegateFailAction::StopHandled
+        );
+        // Call failure: applySegments may already have processed a prefix of
+        // this segment before Java threw — never replay, started or not (1).
+        assert_eq!(
+            delegate_fail_action(CopyFail::CallFailed, false),
+            DelegateFailAction::StopHandled
+        );
+        assert_eq!(
+            delegate_fail_action(CopyFail::CallFailed, true),
+            DelegateFailAction::StopHandled
+        );
     }
 
     #[test]
