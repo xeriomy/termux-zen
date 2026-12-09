@@ -7,7 +7,7 @@
 //! invalid UTF-8) goes through Java's existing `processByte`, so the original state machine stays
 //! the single source of truth and the byte order is exactly the original loop's.
 //!
-//! The scanner (`scan_segments`) is driven by `parser::EscapeParser`, synced per chunk from
+//! The scanner (`scan_chunk`, one fused walk) is driven by `parser::EscapeParser`, synced per chunk from
 //! Java's `mEscapeState`/`mUtf8ToFollow` (plus the DCS pending-ESC boolean): a chunk may start
 //! in any Java state. It only decides when it is safe to fast-path; it must never report
 //! "ground state" while Java could still be inside a sequence. When in doubt it delegates.
@@ -258,11 +258,16 @@ fn is_intercepted_cp(c: u8) -> bool {
 /// The OSC payload prefix Java's fast path keys on (`OSC 1337;`, iTerm image).
 const OSC_FAST_PREFIX: &[u8] = b"1337;";
 
-/// Splits one chunk into `applySegments` segments (positive = fast run, negative =
-/// bytes for Java's `processByte`), driven by `EscapeParser` synced from the Java
-/// fields at chunk entry: `java_state` is `mEscapeState` as Java holds it, so a DCS
-/// with `dcs_esc_pending` set syncs the parser's internal pending substate, whose
-/// value 5 must never be written back to Java (nothing here writes `mEscapeState`).
+/// The fused single walk over one chunk: segmentation plus CSI- and
+/// string-candidate detection in one pass, merging exactly what the former
+/// `scan_segments`, `find_csi_candidates` and `find_string_candidates` walks
+/// did (same parser sync incl. the DCS-pending value 5 never written to Java,
+/// same Utf8Mirror/guard/`osc_prefix`/`SixelTracker` feeding, same candidate
+/// anchoring and guarded-stickiness rules). Candidates are recorded with the
+/// separate walks' semantics even on `scan_segments`' guarded fast path:
+/// while a guard is active the bytes are negative, but string anchoring,
+/// kind/payload-start and guarded tracking still update exactly as
+/// `find_string_candidates` did, payload bytes included via the Utf8Mirror.
 ///
 /// A byte is a fast byte only when the parser is grounded before it (no escape
 /// state, no UTF-8 pending) and no guard is active. String sequences started
@@ -270,12 +275,13 @@ const OSC_FAST_PREFIX: &[u8] = b"1337;";
 /// eligible for native application, and their collected prefix — hence whether
 /// Java has taken or will take a fast path — is not visible from this chunk), as
 /// are OSC `1337;` and sixel DCS sequences detected at their start in this chunk.
-fn scan_segments(
+#[allow(clippy::too_many_lines)]
+fn scan_chunk(
     data: &[u8],
     java_state: u8,
     utf8_to_follow: u8,
     dcs_esc_pending: bool,
-) -> Vec<i32> {
+) -> (Vec<i32>, Vec<CsiCandidate>, Vec<StringCandidate>) {
     let mut parser = parser::EscapeParser::new();
     let synced = if java_state == parser::ESC_DCS && dcs_esc_pending {
         parser::DCS_ESC_PENDING
@@ -299,32 +305,70 @@ fn scan_segments(
 
     let mut segments: Vec<i32> = Vec::new();
     let mut run: i32 = 0;
-    for &b in data {
+
+    // CSI-candidate anchoring (mirrors `find_csi_candidates`).
+    let mut csi_seq_start: Option<usize> = None;
+    let mut csi_bracket_seen = false;
+    let mut csi_out: Vec<CsiCandidate> = Vec::new();
+
+    // String-candidate anchoring (mirrors `find_string_candidates`).
+    let mut str_seq_start: Option<usize> = None;
+    let mut str_kind: Option<StringKind> = None;
+    let mut str_payload_start = 0usize;
+    let mut str_guarded = false;
+    let mut str_out: Vec<StringCandidate> = Vec::new();
+
+    for (i, &b) in data.iter().enumerate() {
         // Stepped for every byte (guarded or not) so it stays in sync with the
         // parser; only consumed by guard detection on the unguarded path.
         let dispatched = utf8.step(b);
-        if guard != Guard::None {
-            if run > 0 {
-                segments.push(run);
-                run = 0;
-            }
-            match segments.last_mut() {
-                Some(last) if *last < 0 => *last -= 1,
-                _ => segments.push(-1),
-            }
-            parser.feed(b);
-            guard = guard_after_byte(guard, b);
-            if guard == Guard::None {
-                osc_prefix = None;
-                sixel = None;
-            }
-            continue;
+        let prev_state = parser.state;
+        let guard_before = guard;
+        let grounded_before = prev_state == parser::ESC_NONE && parser.utf8_to_follow == 0;
+        let fast = guard_before == Guard::None && grounded_before && is_fast_byte(b);
+        let feed = parser.feed(b);
+
+        // CSI anchoring: a fresh escape (from ground, or an ESC restart of the
+        // previous sequence) re-anchors; ESC `[` marks the bracket.
+        if b == 0x1B && parser.state == parser::ESC {
+            csi_seq_start = Some(i);
+            csi_bracket_seen = false;
+        } else if prev_state == parser::ESC && parser.state == parser::ESC_CSI {
+            csi_bracket_seen = true;
         }
 
-        let prev_state = parser.state;
-        let grounded_before = prev_state == parser::ESC_NONE && parser.utf8_to_follow == 0;
-        let fast = grounded_before && is_fast_byte(b);
-        let feed = parser.feed(b);
+        // String anchoring, plus the shared OSC/sixel tracker initiation the
+        // segment walk also performed on an ESC -> OSC/DCS transition. A guard
+        // active at the anchor spans the candidate, so it starts out guarded.
+        if b == 0x1B && parser.state == parser::ESC {
+            str_seq_start = Some(i);
+            str_kind = None;
+            str_guarded = guard_before != Guard::None;
+            osc_prefix = None;
+            sixel = None;
+        } else if prev_state == parser::ESC {
+            match parser.state {
+                parser::ESC_OSC => osc_prefix = Some(0),
+                parser::ESC_DCS => sixel = Some(SixelTracker::new()),
+                _ => {}
+            }
+            // Only an introducer immediately after the anchoring ESC can be
+            // batch-applied: executed controls between ESC and `]`/`P`/`_`
+            // (LF, BS, ...) have side effects the payload entry never sees,
+            // so those candidates delegate instead.
+            if str_seq_start.map(|s| i == s + 1).unwrap_or(false) && str_kind.is_none() {
+                str_kind = match parser.state {
+                    parser::ESC_OSC => Some(StringKind::Osc),
+                    parser::ESC_DCS => Some(StringKind::Dcs),
+                    parser::ESC_APC => Some(StringKind::Apc),
+                    _ => None,
+                };
+                if str_kind.is_some() {
+                    str_payload_start = i + 1;
+                }
+            }
+        }
+
         if fast {
             run += 1;
             continue;
@@ -338,99 +382,153 @@ fn scan_segments(
             _ => segments.push(-1),
         }
 
-        // Sequence-start transitions inside this chunk begin guard detection.
-        if prev_state == parser::ESC && parser.state == parser::ESC_OSC {
-            osc_prefix = Some(0);
-        } else if prev_state == parser::ESC && parser.state == parser::ESC_DCS {
-            sixel = Some(SixelTracker::new());
-        }
-
-        // Guard detection is fed only codepoints Java actually collects into
-        // mTerminalControlArgs (mirroring processCodePoint's intercept order):
-        // intercepted controls/CAN/SUB/ESC/BEL, C1s, partial or interrupted
-        // UTF-8 bytes and ambiguous synced-prefix completions collect nothing
-        // and must never cancel detection (ignoring them can only over-guard,
-        // which delegates exactly). A collected mismatch cancels, as in Java.
-        if let Some(matched) = osc_prefix {
-            // The collected char for this dispatch in an OSC sequence, if any.
-            // In ESC_OSC__ESC Java collects the pending ESC first, then the char;
-            // ESC matches no prefix byte, so any collected char there cancels.
-            let collected: Option<Dispatch> = match prev_state {
-                parser::ESC_OSC => match dispatched {
-                    Dispatch::Ascii(c) if !is_intercepted_cp(c) => Some(Dispatch::Ascii(c)),
-                    Dispatch::Generic => Some(Dispatch::Generic),
-                    _ => None,
-                },
-                parser::ESC_OSC__ESC => match dispatched {
-                    // '\\' terminates (not collected); intercepted codepoints
-                    // are not collected and retain the pending substate.
-                    Dispatch::Ascii(c) if c != b'\\' && !is_intercepted_cp(c) => {
-                        Some(Dispatch::Ascii(c))
-                    }
-                    Dispatch::Generic => Some(Dispatch::Generic),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(c) = collected {
-                let cancel = prev_state == parser::ESC_OSC__ESC
-                    || match c {
-                        Dispatch::Ascii(c) => c != OSC_FAST_PREFIX[matched],
-                        Dispatch::Generic | Dispatch::None => true,
-                    };
-                if cancel {
-                    osc_prefix = None;
-                } else {
-                    let matched = matched + 1;
-                    if matched == OSC_FAST_PREFIX.len() {
-                        guard = Guard::Osc { esc_pending: false };
-                        osc_prefix = None;
-                        sixel = None;
-                    } else {
-                        osc_prefix = Some(matched);
-                    }
-                }
+        if guard_before != Guard::None {
+            if str_seq_start.is_some() {
+                str_guarded = true;
             }
-        }
-
-        if let Some(tracker) = sixel.as_mut() {
-            // Collected DCS chars, as tracker bytes: a generic character is any
-            // "other" char for Java's sixel check. In DCS-pending, a collected
-            // '\\' is ST (doDcs terminator branch), not payload; ESC and all
-            // intercepted codepoints collect nothing and retain the pending flag.
-            let collected: Option<u8> =
-                if prev_state != parser::ESC_DCS && prev_state != parser::DCS_ESC_PENDING {
-                    None
-                } else {
-                    match dispatched {
-                        Dispatch::Ascii(c) if !is_intercepted_cp(c) => {
-                            if prev_state == parser::DCS_ESC_PENDING && c == b'\\' {
-                                None
-                            } else {
-                                Some(c)
-                            }
-                        }
-                        Dispatch::Generic => Some(0x80),
-                        Dispatch::None | Dispatch::Ascii(_) => None,
-                    }
-                };
-            if let Some(pb) = collected {
-                if tracker.feed(pb) {
-                    guard = Guard::Dcs { esc_pending: false };
-                }
-            }
-            if guard != Guard::None {
+            guard = guard_after_byte(guard_before, b);
+            if guard == Guard::None {
                 osc_prefix = None;
                 sixel = None;
             }
+        } else {
+            // Guard detection is fed only codepoints Java actually collects into
+            // mTerminalControlArgs (mirroring processCodePoint's intercept order):
+            // intercepted controls/CAN/SUB/ESC/BEL, C1s, partial or interrupted
+            // UTF-8 bytes and ambiguous synced-prefix completions collect nothing
+            // and must never cancel detection (ignoring them can only over-guard,
+            // which delegates exactly). A collected mismatch cancels, as in Java.
+            if let Some(matched) = osc_prefix {
+                // The collected char for this dispatch in an OSC sequence, if any.
+                // In ESC_OSC__ESC Java collects the pending ESC first, then the char;
+                // ESC matches no prefix byte, so any collected char there cancels.
+                let collected: Option<Dispatch> = match prev_state {
+                    parser::ESC_OSC => match dispatched {
+                        Dispatch::Ascii(c) if !is_intercepted_cp(c) => Some(Dispatch::Ascii(c)),
+                        Dispatch::Generic => Some(Dispatch::Generic),
+                        _ => None,
+                    },
+                    parser::ESC_OSC__ESC => match dispatched {
+                        // '\\' terminates (not collected); intercepted codepoints
+                        // are not collected and retain the pending substate.
+                        Dispatch::Ascii(c) if c != b'\\' && !is_intercepted_cp(c) => {
+                            Some(Dispatch::Ascii(c))
+                        }
+                        Dispatch::Generic => Some(Dispatch::Generic),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(c) = collected {
+                    let cancel = prev_state == parser::ESC_OSC__ESC
+                        || match c {
+                            Dispatch::Ascii(c) => c != OSC_FAST_PREFIX[matched],
+                            Dispatch::Generic | Dispatch::None => true,
+                        };
+                    if cancel {
+                        osc_prefix = None;
+                    } else {
+                        let matched = matched + 1;
+                        if matched == OSC_FAST_PREFIX.len() {
+                            guard = Guard::Osc { esc_pending: false };
+                            osc_prefix = None;
+                            sixel = None;
+                            if str_seq_start.is_some() {
+                                str_guarded = true;
+                            }
+                        } else {
+                            osc_prefix = Some(matched);
+                        }
+                    }
+                }
+            }
+
+            if let Some(tracker) = sixel.as_mut() {
+                // Collected DCS chars, as tracker bytes: a generic character is any
+                // "other" char for Java's sixel check. In DCS-pending, a collected
+                // '\\' is ST (doDcs terminator branch), not payload; ESC and all
+                // intercepted codepoints collect nothing and retain the pending flag.
+                let collected: Option<u8> =
+                    if prev_state != parser::ESC_DCS && prev_state != parser::DCS_ESC_PENDING {
+                        None
+                    } else {
+                        match dispatched {
+                            Dispatch::Ascii(c) if !is_intercepted_cp(c) => {
+                                if prev_state == parser::DCS_ESC_PENDING && c == b'\\' {
+                                    None
+                                } else {
+                                    Some(c)
+                                }
+                            }
+                            Dispatch::Generic => Some(0x80),
+                            Dispatch::None | Dispatch::Ascii(_) => None,
+                        }
+                    };
+                if let Some(pb) = collected {
+                    if tracker.feed(pb) {
+                        guard = Guard::Dcs { esc_pending: false };
+                    }
+                }
+                if guard != Guard::None {
+                    osc_prefix = None;
+                    sixel = None;
+                    if str_seq_start.is_some() {
+                        str_guarded = true;
+                    }
+                }
+            }
         }
 
-        if matches!(
-            feed,
-            parser::Feed::SequenceComplete | parser::Feed::SequenceAborted
-        ) {
-            osc_prefix = None;
-            sixel = None;
+        match feed {
+            parser::Feed::SequenceComplete => {
+                if csi_bracket_seen {
+                    if let Some(start) = csi_seq_start {
+                        let parsed = parser::parse_csi(&data[start..=i]);
+                        let op = parsed
+                            .as_ref()
+                            .and_then(|p| parser::csi_op(p.final_byte, p.private, &p.params));
+                        csi_out.push(CsiCandidate {
+                            start,
+                            end: i + 1,
+                            op,
+                            subparam_mask: parsed.map(|p| p.subparam_mask).unwrap_or(0),
+                        });
+                    }
+                }
+                csi_seq_start = None;
+                csi_bracket_seen = false;
+            }
+            parser::Feed::SequenceAborted => {
+                csi_seq_start = None;
+                csi_bracket_seen = false;
+            }
+            _ => {}
+        }
+        match feed {
+            parser::Feed::SequenceComplete => {
+                if let (Some(start), Some(k)) = (str_seq_start, str_kind) {
+                    str_out.push(StringCandidate {
+                        start,
+                        end: i + 1,
+                        payload_start: str_payload_start,
+                        kind: k,
+                        guarded: str_guarded,
+                    });
+                }
+                str_seq_start = None;
+                str_kind = None;
+                str_guarded = false;
+                osc_prefix = None;
+                sixel = None;
+            }
+            parser::Feed::SequenceAborted => {
+                str_seq_start = None;
+                str_kind = None;
+                str_guarded = false;
+                osc_prefix = None;
+                sixel = None;
+            }
+            _ => {}
         }
         // ESC from ESC_OSC__ESC restarts the escape in Java: the OSC sequence ended
         // without a completion feed, so any OSC prefix tracking ends with it.
@@ -441,7 +539,19 @@ fn scan_segments(
     if run > 0 {
         segments.push(run);
     }
-    segments
+    (segments, csi_out, str_out)
+}
+
+/// Test-only projection of [`scan_chunk`]: the unit tests pin the separate
+/// segment walk's exact output.
+#[cfg(test)]
+fn scan_segments(
+    data: &[u8],
+    java_state: u8,
+    utf8_to_follow: u8,
+    dcs_esc_pending: bool,
+) -> Vec<i32> {
+    scan_chunk(data, java_state, utf8_to_follow, dcs_esc_pending).0
 }
 
 /// Whether `b` is a printable byte in the ground state: Java's `processCodePoint` sends every
@@ -468,6 +578,21 @@ fn is_fast_byte(b: u8) -> bool {
 /// `false` only when the chunk cannot be taken at all (field/method lookup
 /// failure before anything was applied), in which case Java runs its byte loop.
 /// Returns `true` when the whole chunk was processed here.
+///
+/// Dispatch: one fused [`scan_chunk`] walk plans the chunk. Delegated ranges
+/// (negative-segment bytes not applied natively, rejected candidates, positive
+/// runs whose direct guards fail or which the run writer only partly takes)
+/// accumulate in a contiguous pending region and reach Java in single batched
+/// `applySegments` calls over the original buffer, flushed before a candidate
+/// is evaluated for native application (the grounded re-read must see Java
+/// caught up), before a direct positive run (the writer's Java callbacks read
+/// Java cursor/style fields pending bytes would have changed), and at chunk
+/// end. Positive runs whose Java-`applySegments` guards pass are applied
+/// directly by the run writer on the chunk slice. `started` keeps its
+/// pre-batch meaning: until the first byte is actually applied (flush,
+/// direct run or native candidate), a pre-call failure can still fall back
+/// to Java's byte loop for the whole chunk (return 0); any later failure
+/// never replays (return 1, see `delegate_fail_action`).
 #[no_mangle]
 pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local>(
     mut env: JNIEnv<'local>,
@@ -504,14 +629,15 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
         Ok(c) => c,
         Err(_) => return 0,
     };
-    let apply_id = match env.get_method_id(&class, "applySegments", "([B[I)V") {
+    let apply_id = match env.get_method_id(&class, "applySegments", "([BI[I)V") {
         Ok(id) => id,
         Err(_) => return 0,
     };
     let _ = env.delete_local_ref(class);
 
-    // Copy the chunk out: delegated sub-ranges go back through Java as copies,
-    // and the array must not stay pinned while Java is called.
+    // Copy the chunk out for scanning and direct runs: delegated ranges go
+    // back through Java on the original (unpinned) buffer, and the array
+    // must not stay pinned while Java is called. The pin ends with this block.
     let data: Vec<u8> = {
         // SAFETY: the array is only read and released without copying back when `elements` drops.
         match unsafe { env.get_array_elements(&buffer, jni::objects::ReleaseMode::NoCopyBack) } {
@@ -524,39 +650,141 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
         }
     };
 
-    // Split the chunk by parser classification: positive segment = fast run
-    // (printable ASCII + CR/LF/VT/FF in the ground state), negative = bytes for
-    // processByte. Inside negative segments, completed in-chunk CSI sequences
-    // with a decoded op are applied natively when Java is grounded at their
-    // start; everything else delegates byte-exact through applySegments.
-    let segments = scan_segments(&data, java_state, utf8_to_follow, dcs_esc_pending);
-    let candidates = find_csi_candidates(&data, java_state, utf8_to_follow, dcs_esc_pending);
-    let string_candidates =
-        find_string_candidates(&data, java_state, utf8_to_follow, dcs_esc_pending);
+    // One fused walk: positive segment = fast run (printable ASCII +
+    // CR/LF/VT/FF in the ground state), negative = bytes for processByte.
+    // Inside negative segments, completed in-chunk CSI sequences with a decoded
+    // op are applied natively when Java is grounded at their start; everything
+    // else delegates byte-exact through the pending-region batching above.
+    let (segments, candidates, string_candidates) =
+        scan_chunk(&data, java_state, utf8_to_follow, dcs_esc_pending);
 
     let mut st = RunState::default();
+    let mut pending = Pending::empty();
     let mut pos = 0usize;
     let mut cand_idx = 0usize;
     let mut scnd_idx = 0usize;
-    // Until the first segment is applied or delegated, a pre-call delegation
-    // failure can still fall back to Java's byte loop for the whole chunk
-    // (return 0); a call failure never may (see delegate_fail_action).
     let mut started = false;
     for &seg in &segments {
         if seg > 0 {
             let run_len = seg as usize;
-            if let Err(fail) = apply_segments_copy(
+            let run_start = pos;
+            // Leading-break prefix: delegate it exactly as Java's
+            // applySegments pre-loop processes it (processCodePoint per
+            // break) instead of handing it to the run writer. The writer
+            // can take leading breaks (it handles CR/LF anywhere, and its
+            // scroll case delegates per byte when it cannot scroll
+            // inline), and delegating the prefix matches the combined
+            // Java pre-loop + nativeRunCells behaviour byte-for-byte —
+            // but a breaks-only segment (e.g. the CRLF between two SGRs
+            // in escape-heavy output) would otherwise pay a full
+            // run-writer entry (screen fetch, state reads, scroll
+            // precheck) for a couple of bytes Java handles in place; the
+            // Java pre-loop exists because those breaks are "cheaper here
+            // than a native call". The prefix appends contiguously to any
+            // pending delegated bytes and flushes with them below.
+            // Mid-run breaks still go to the writer with the remainder.
+            let mut lead = 0usize;
+            while lead < run_len && matches!(data[run_start + lead], b'\r' | b'\n' | 0x0B | 0x0C) {
+                lead += 1;
+            }
+            if lead > 0 {
+                if let Err(fail) = append_pending(
+                    &mut env,
+                    &emulator,
+                    apply_id,
+                    &buffer,
+                    &mut pending,
+                    &mut st,
+                    &mut started,
+                    run_start,
+                    lead as i32,
+                ) {
+                    return delegate_fail_return(&mut env, fail, started);
+                }
+                pos += lead;
+                if lead == run_len {
+                    continue;
+                }
+            }
+            let rem_start = pos;
+            let rem_len = run_len - lead;
+            // Flush trigger (b): pending delegated bytes must reach Java before
+            // the direct-run guards (and the writer's callbacks) read its fields.
+            if let Err(fail) = flush_pending(
                 &mut env,
                 &emulator,
                 apply_id,
-                &data[pos..pos + run_len],
-                seg,
+                &buffer,
+                &mut pending,
+                &mut st,
+                &mut started,
             ) {
                 return delegate_fail_return(&mut env, fail, started);
             }
-            started = true;
-            pos += run_len;
-            invalidate_csi_state(&mut st);
+            match direct_run_style(&mut env, &emulator, &ids, &mut st) {
+                Some(style) => {
+                    let consumed = run_cells_inner(
+                        &mut env,
+                        &emulator,
+                        &ids,
+                        &buffer,
+                        &data[rem_start..rem_start + rem_len],
+                        rem_start,
+                        style,
+                    );
+                    // The writer may return with a Java exception pending (a
+                    // failed callback); no further JNI call is safe then, and
+                    // the pre-batch flow's net effect (exception propagates,
+                    // remainder never replayed) is return 1 with it pending.
+                    if env.exception_check().unwrap_or(true) {
+                        return 1;
+                    }
+                    let consumed = consumed.max(0) as usize;
+                    if consumed > 0 {
+                        started = true;
+                    }
+                    if consumed < rem_len {
+                        // Remainder (the whole remainder run when consumed == 0)
+                        // delegates as a positive segment: Java's applySegments
+                        // then runs its leading-break loop and processCodePoint
+                        // remainder, exactly as after a partial nativeRunCells take.
+                        let rem = (rem_len - consumed) as i32;
+                        if let Err(fail) = append_pending(
+                            &mut env,
+                            &emulator,
+                            apply_id,
+                            &buffer,
+                            &mut pending,
+                            &mut st,
+                            &mut started,
+                            rem_start + consumed,
+                            rem,
+                        ) {
+                            return delegate_fail_return(&mut env, fail, started);
+                        }
+                    }
+                    // The writer changes no style/margin/mode fields (its Java
+                    // callbacks are emit/processCodePoint cell writes), so the
+                    // mirrored style/mode caches stay valid across direct runs;
+                    // any later flush or applied string payload invalidates them.
+                }
+                None => {
+                    if let Err(fail) = append_pending(
+                        &mut env,
+                        &emulator,
+                        apply_id,
+                        &buffer,
+                        &mut pending,
+                        &mut st,
+                        &mut started,
+                        rem_start,
+                        rem_len as i32,
+                    ) {
+                        return delegate_fail_return(&mut env, fail, started);
+                    }
+                }
+            }
+            pos = rem_start + rem_len;
             continue;
         }
         let seg_end = pos + (-seg) as usize;
@@ -579,7 +807,7 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
             // anchored at the same ESCs); take the earlier one. A string
             // candidate is batch-applied only when unguarded and Java is
             // grounded at its start — guarded (OSC 1337; / sixel / spanning
-            // a guard) and started-before sequences keep Task 2 delegation.
+            // a guard) and started-before sequences keep delegation.
             let use_string = match (cand, scnd) {
                 (Some(c), Some(s)) => s.start < c.start,
                 (None, Some(_)) => true,
@@ -589,71 +817,111 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
                 let sc = scnd.expect("use_string implies a string candidate");
                 if sc.start > cur {
                     let n = (sc.start - cur) as i32;
-                    if let Err(fail) =
-                        apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..sc.start], -n)
-                    {
+                    if let Err(fail) = append_pending(
+                        &mut env,
+                        &emulator,
+                        apply_id,
+                        &buffer,
+                        &mut pending,
+                        &mut st,
+                        &mut started,
+                        cur,
+                        -n,
+                    ) {
                         return delegate_fail_return(&mut env, fail, started);
                     }
-                    started = true;
-                    invalidate_csi_state(&mut st);
                     cur = sc.start;
                     continue;
                 }
-                let grounded = !sc.guarded
-                    && get_i(&mut env, &emulator, ids.escape_state)
-                        .map(|s| s == 0)
-                        .unwrap_or(false)
-                    && get_b(&mut env, &emulator, ids.utf8_to_follow)
-                        .map(|u| u == 0)
-                        .unwrap_or(false);
-                let applied = grounded
-                    && match apply_string_sequence(
+                // cur == sc.start. A guarded candidate is never evaluated for
+                // native application: it just extends the pending region.
+                let applied = if sc.guarded {
+                    false
+                } else {
+                    // Flush trigger (a): the grounded re-read below must see
+                    // Java caught up with every byte before this sequence.
+                    if let Err(fail) = flush_pending(
                         &mut env,
                         &emulator,
-                        &ids,
-                        sc.kind,
-                        &data[sc.payload_start..sc.end],
+                        apply_id,
+                        &buffer,
+                        &mut pending,
+                        &mut st,
+                        &mut started,
                     ) {
-                        Ok(a) => a,
-                        Err(fail) => return delegate_fail_return(&mut env, fail, started),
-                    };
-                if applied {
-                    started = true;
-                } else {
-                    let n = (sc.end - cur) as i32;
-                    if let Err(fail) =
-                        apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..sc.end], -n)
-                    {
                         return delegate_fail_return(&mut env, fail, started);
                     }
+                    let grounded = get_i(&mut env, &emulator, ids.escape_state)
+                        .map(|s| s == 0)
+                        .unwrap_or(false)
+                        && get_b(&mut env, &emulator, ids.utf8_to_follow)
+                            .map(|u| u == 0)
+                            .unwrap_or(false);
+                    grounded
+                        && match apply_string_sequence(
+                            &mut env,
+                            &emulator,
+                            &ids,
+                            sc.kind,
+                            &data[sc.payload_start..sc.end],
+                        ) {
+                            Ok(a) => a,
+                            Err(fail) => return delegate_fail_return(&mut env, fail, started),
+                        }
+                };
+                if applied {
                     started = true;
+                    invalidate_csi_state(&mut st);
+                } else if let Err(fail) = append_pending(
+                    &mut env,
+                    &emulator,
+                    apply_id,
+                    &buffer,
+                    &mut pending,
+                    &mut st,
+                    &mut started,
+                    cur,
+                    -((sc.end - cur) as i32),
+                ) {
+                    return delegate_fail_return(&mut env, fail, started);
                 }
-                invalidate_csi_state(&mut st);
                 cur = sc.end;
                 scnd_idx += 1;
                 continue;
             }
             let Some(cand) = cand else {
                 let n = (seg_end - cur) as i32;
-                if let Err(fail) =
-                    apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..seg_end], -n)
-                {
+                if let Err(fail) = append_pending(
+                    &mut env,
+                    &emulator,
+                    apply_id,
+                    &buffer,
+                    &mut pending,
+                    &mut st,
+                    &mut started,
+                    cur,
+                    -n,
+                ) {
                     return delegate_fail_return(&mut env, fail, started);
                 }
-                started = true;
-                invalidate_csi_state(&mut st);
                 break;
             };
             let (c_start, c_end) = (cand.start, cand.end);
             if c_start > cur {
                 let n = (c_start - cur) as i32;
-                if let Err(fail) =
-                    apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..c_start], -n)
-                {
+                if let Err(fail) = append_pending(
+                    &mut env,
+                    &emulator,
+                    apply_id,
+                    &buffer,
+                    &mut pending,
+                    &mut st,
+                    &mut started,
+                    cur,
+                    -n,
+                ) {
                     return delegate_fail_return(&mut env, fail, started);
                 }
-                started = true;
-                invalidate_csi_state(&mut st);
                 cur = c_start;
                 continue;
             }
@@ -661,37 +929,68 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
             // before the sequence (so skipping its bytes leaves Java exactly
             // where it would be after processing them), the op is reproduced
             // exactly, and colon-subparameter SGR (delegated whole) is absent.
+            // A candidate that cannot be applied at all (no op / colon SGR)
+            // is never evaluated: it just extends the pending region.
             let delegate_sgr =
                 matches!(&cand.op, Some(parser::CsiOp::Sgr(_))) && cand.subparam_mask != 0;
-            let grounded = get_i(&mut env, &emulator, ids.escape_state)
-                .map(|s| s == 0)
-                .unwrap_or(false)
-                && get_b(&mut env, &emulator, ids.utf8_to_follow)
-                    .map(|u| u == 0)
-                    .unwrap_or(false);
-            let applied = !delegate_sgr
-                && grounded
-                && cand
-                    .op
-                    .clone()
-                    .is_some_and(|op| apply_csi(&mut env, &emulator, &ids, &mut st, op));
-            if applied {
-                started = true;
-                cur = c_end;
+            let applied = if delegate_sgr || cand.op.is_none() {
+                false
             } else {
-                let n = (c_end - cur) as i32;
-                if let Err(fail) =
-                    apply_segments_copy(&mut env, &emulator, apply_id, &data[cur..c_end], -n)
-                {
+                // Flush trigger (a) before the grounded re-read.
+                if let Err(fail) = flush_pending(
+                    &mut env,
+                    &emulator,
+                    apply_id,
+                    &buffer,
+                    &mut pending,
+                    &mut st,
+                    &mut started,
+                ) {
                     return delegate_fail_return(&mut env, fail, started);
                 }
+                let grounded = get_i(&mut env, &emulator, ids.escape_state)
+                    .map(|s| s == 0)
+                    .unwrap_or(false)
+                    && get_b(&mut env, &emulator, ids.utf8_to_follow)
+                        .map(|u| u == 0)
+                        .unwrap_or(false);
+                grounded
+                    && cand
+                        .op
+                        .clone()
+                        .is_some_and(|op| apply_csi(&mut env, &emulator, &ids, &mut st, op))
+            };
+            if applied {
                 started = true;
-                invalidate_csi_state(&mut st);
-                cur = c_end;
+            } else if let Err(fail) = append_pending(
+                &mut env,
+                &emulator,
+                apply_id,
+                &buffer,
+                &mut pending,
+                &mut st,
+                &mut started,
+                cur,
+                -((c_end - cur) as i32),
+            ) {
+                return delegate_fail_return(&mut env, fail, started);
             }
+            cur = c_end;
             cand_idx += 1;
         }
         pos = seg_end;
+    }
+    // Flush trigger (c): chunk end.
+    if let Err(fail) = flush_pending(
+        &mut env,
+        &emulator,
+        apply_id,
+        &buffer,
+        &mut pending,
+        &mut st,
+        &mut started,
+    ) {
+        return delegate_fail_return(&mut env, fail, started);
     }
     1
 }
@@ -785,6 +1084,11 @@ struct Ids {
     osc_payload: Option<JMethodID>,
     dcs_payload: Option<JMethodID>,
     apc_payload: Option<JMethodID>,
+    /// Direct-run guard fields (optional: a missing entry only makes direct
+    /// positive runs delegate, never the whole chunk).
+    use_line_drawing_g0: Option<JFieldID>,
+    use_line_drawing_g1: Option<JFieldID>,
+    insert_mode: Option<JFieldID>,
 }
 
 /// `DECSET_BIT_AUTOWRAP` in TerminalEmulator (`1 << 3`): pending-wrap behaviour is on.
@@ -905,6 +1209,27 @@ fn init_ids(env: &mut JNIEnv) -> Option<Ids> {
                 None
             }
         },
+        use_line_drawing_g0: match env.get_field_id(&emu_class, "mUseLineDrawingG0", "Z") {
+            Ok(id) => Some(id),
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        },
+        use_line_drawing_g1: match env.get_field_id(&emu_class, "mUseLineDrawingG1", "Z") {
+            Ok(id) => Some(id),
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        },
+        insert_mode: match env.get_field_id(&emu_class, "mInsertMode", "Z") {
+            Ok(id) => Some(id),
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        },
     };
     let _ = IDS.set(found);
     IDS.get().copied()
@@ -940,6 +1265,14 @@ struct RunState {
     underline: i32,
     effect: i32,
     style_loaded: bool,
+    /// Cached `mUseLineDrawingG0`/`mUseLineDrawingG1`/`mInsertMode` for the
+    /// direct-run guards, loaded lazily like the style and invalidated with
+    /// it (only delegated bytes or string payloads can change them, and both
+    /// pass through a flush / applied-string invalidation).
+    line_drawing_g0: bool,
+    line_drawing_g1: bool,
+    insert_mode: bool,
+    mode_guards_loaded: bool,
     /// Lazy-load flags: most segments never scroll or wrap, so the margin/scroll fields are
     /// only read when a CR, LF or boundary actually needs them (see the `ensure_*` helpers).
     margins_loaded: bool,
@@ -1054,6 +1387,7 @@ fn ensure_style(env: &mut JNIEnv, emu: &JObject, ids: &Ids, st: &mut RunState) -
 fn invalidate_csi_state(st: &mut RunState) {
     st.margins_loaded = false;
     st.style_loaded = false;
+    st.mode_guards_loaded = false;
 }
 
 /// Applies one cursor-motion CSI (CUU/CUD/CUF/CUB/CUP/HVP/CHA/VPA) exactly as
@@ -1345,64 +1679,18 @@ struct CsiCandidate {
     subparam_mask: u32,
 }
 
-/// Finds completed CSI sequences that start and complete within this chunk,
-/// by walking the chunk with an `EscapeParser` synced exactly like
-/// `scan_segments`. A sequence already open at chunk entry never becomes a
-/// candidate (chunk rule: it delegates whole), and an ESC restart inside a
-/// sequence re-anchors the candidate at the new ESC.
+/// Test-only projection of [`scan_chunk`]: the unit tests pin the separate
+/// CSI-finder walk's exact output (completed in-chunk CSI sequences only;
+/// started-before and spanning sequences are never candidates, and an ESC
+/// restart re-anchors at the new ESC).
+#[cfg(test)]
 fn find_csi_candidates(
     data: &[u8],
     java_state: u8,
     utf8_to_follow: u8,
     dcs_esc_pending: bool,
 ) -> Vec<CsiCandidate> {
-    let mut parser = parser::EscapeParser::new();
-    let synced = if java_state == parser::ESC_DCS && dcs_esc_pending {
-        parser::DCS_ESC_PENDING
-    } else {
-        java_state
-    };
-    parser.sync(synced, utf8_to_follow);
-    let mut seq_start: Option<usize> = None;
-    let mut bracket_seen = false;
-    let mut out: Vec<CsiCandidate> = Vec::new();
-    for (i, &b) in data.iter().enumerate() {
-        let before = parser.state;
-        let feed = parser.feed(b);
-        if b == 0x1B && parser.state == parser::ESC {
-            // Fresh escape (from ground, or an ESC restart of the previous one).
-            seq_start = Some(i);
-            bracket_seen = false;
-        } else if before == parser::ESC && parser.state == parser::ESC_CSI {
-            bracket_seen = true;
-        }
-        match feed {
-            parser::Feed::SequenceComplete => {
-                if bracket_seen {
-                    if let Some(start) = seq_start {
-                        let parsed = parser::parse_csi(&data[start..=i]);
-                        let op = parsed
-                            .as_ref()
-                            .and_then(|p| parser::csi_op(p.final_byte, p.private, &p.params));
-                        out.push(CsiCandidate {
-                            start,
-                            end: i + 1,
-                            op,
-                            subparam_mask: parsed.map(|p| p.subparam_mask).unwrap_or(0),
-                        });
-                    }
-                }
-                seq_start = None;
-                bracket_seen = false;
-            }
-            parser::Feed::SequenceAborted => {
-                seq_start = None;
-                bracket_seen = false;
-            }
-            _ => {}
-        }
-    }
-    out
+    scan_chunk(data, java_state, utf8_to_follow, dcs_esc_pending).1
 }
 
 /// Which string sequence a [`StringCandidate`] holds.
@@ -1429,203 +1717,18 @@ struct StringCandidate {
     guarded: bool,
 }
 
-/// Finds completed string sequences that start and complete within this
-/// chunk, by walking the chunk with an `EscapeParser` synced exactly like
-/// `scan_segments`, including its guard trackers (OSC `1337;` prefix and
-/// sixel setup detection fed only collected code points). A sequence
-/// already open at chunk entry never becomes a candidate (chunk rule: it
-/// delegates whole), and an ESC restart inside a sequence re-anchors the
-/// candidate at the new ESC.
-#[allow(clippy::too_many_lines)]
+/// Test-only projection of [`scan_chunk`]: the unit tests pin the separate
+/// string-finder walk's exact output (completed in-chunk string sequences
+/// only; started-before and spanning sequences are never candidates, and an
+/// ESC restart re-anchors at the new ESC).
+#[cfg(test)]
 fn find_string_candidates(
     data: &[u8],
     java_state: u8,
     utf8_to_follow: u8,
     dcs_esc_pending: bool,
 ) -> Vec<StringCandidate> {
-    let mut parser = parser::EscapeParser::new();
-    let synced = if java_state == parser::ESC_DCS && dcs_esc_pending {
-        parser::DCS_ESC_PENDING
-    } else {
-        java_state
-    };
-    parser.sync(synced, utf8_to_follow);
-
-    let mut guard = match synced {
-        parser::ESC_OSC => Guard::Osc { esc_pending: false },
-        parser::ESC_OSC__ESC => Guard::Osc { esc_pending: true },
-        parser::ESC_DCS => Guard::Dcs { esc_pending: false },
-        parser::DCS_ESC_PENDING => Guard::Dcs { esc_pending: true },
-        _ => Guard::None,
-    };
-    let mut osc_prefix: Option<usize> = None;
-    let mut sixel: Option<SixelTracker> = None;
-    let mut utf8 = Utf8Mirror::new(utf8_to_follow);
-
-    let mut seq_start: Option<usize> = None;
-    let mut kind: Option<StringKind> = None;
-    let mut payload_start = 0usize;
-    let mut guarded = false;
-    let mut out: Vec<StringCandidate> = Vec::new();
-
-    for (i, &b) in data.iter().enumerate() {
-        // Stepped for every byte (guarded or not) so it stays in sync with
-        // the parser; only consumed by guard detection on the unguarded path
-        // (mirrors `scan_segments`).
-        let dispatched = utf8.step(b);
-        let prev_state = parser.state;
-        let feed = parser.feed(b);
-
-        if b == 0x1B && parser.state == parser::ESC {
-            // Fresh escape (from ground, or an ESC restart of the previous
-            // sequence): re-anchor. A guard active at the anchor spans this
-            // candidate, so it starts out guarded.
-            seq_start = Some(i);
-            kind = None;
-            guarded = guard != Guard::None;
-            osc_prefix = None;
-            sixel = None;
-        } else if prev_state == parser::ESC {
-            match parser.state {
-                parser::ESC_OSC => osc_prefix = Some(0),
-                parser::ESC_DCS => sixel = Some(SixelTracker::new()),
-                _ => {}
-            }
-            // Only an introducer immediately after the anchoring ESC can be
-            // batch-applied: executed controls between ESC and `]`/`P`/`_`
-            // (LF, BS, ...) have side effects the payload entry never sees,
-            // so those candidates delegate instead.
-            if seq_start.map(|s| i == s + 1).unwrap_or(false) && kind.is_none() {
-                kind = match parser.state {
-                    parser::ESC_OSC => Some(StringKind::Osc),
-                    parser::ESC_DCS => Some(StringKind::Dcs),
-                    parser::ESC_APC => Some(StringKind::Apc),
-                    _ => None,
-                };
-                if kind.is_some() {
-                    payload_start = i + 1;
-                }
-            }
-        }
-
-        if guard != Guard::None {
-            if seq_start.is_some() {
-                guarded = true;
-            }
-            guard = guard_after_byte(guard, b);
-            if guard == Guard::None {
-                osc_prefix = None;
-                sixel = None;
-            }
-        } else {
-            // Guard detection, fed only codepoints Java actually collects
-            // (mirrors `scan_segments` exactly).
-            if let Some(matched) = osc_prefix {
-                let collected: Option<Dispatch> = match prev_state {
-                    parser::ESC_OSC => match dispatched {
-                        Dispatch::Ascii(c) if !is_intercepted_cp(c) => Some(Dispatch::Ascii(c)),
-                        Dispatch::Generic => Some(Dispatch::Generic),
-                        _ => None,
-                    },
-                    parser::ESC_OSC__ESC => match dispatched {
-                        Dispatch::Ascii(c) if c != b'\\' && !is_intercepted_cp(c) => {
-                            Some(Dispatch::Ascii(c))
-                        }
-                        Dispatch::Generic => Some(Dispatch::Generic),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(c) = collected {
-                    let cancel = prev_state == parser::ESC_OSC__ESC
-                        || match c {
-                            Dispatch::Ascii(c) => c != OSC_FAST_PREFIX[matched],
-                            Dispatch::Generic | Dispatch::None => true,
-                        };
-                    if cancel {
-                        osc_prefix = None;
-                    } else {
-                        let matched = matched + 1;
-                        if matched == OSC_FAST_PREFIX.len() {
-                            guard = Guard::Osc { esc_pending: false };
-                            osc_prefix = None;
-                            sixel = None;
-                            if seq_start.is_some() {
-                                guarded = true;
-                            }
-                        } else {
-                            osc_prefix = Some(matched);
-                        }
-                    }
-                }
-            }
-
-            if let Some(tracker) = sixel.as_mut() {
-                let collected: Option<u8> =
-                    if prev_state != parser::ESC_DCS && prev_state != parser::DCS_ESC_PENDING {
-                        None
-                    } else {
-                        match dispatched {
-                            Dispatch::Ascii(c) if !is_intercepted_cp(c) => {
-                                if prev_state == parser::DCS_ESC_PENDING && c == b'\\' {
-                                    None
-                                } else {
-                                    Some(c)
-                                }
-                            }
-                            Dispatch::Generic => Some(0x80),
-                            Dispatch::None | Dispatch::Ascii(_) => None,
-                        }
-                    };
-                if let Some(pb) = collected {
-                    if tracker.feed(pb) {
-                        guard = Guard::Dcs { esc_pending: false };
-                    }
-                }
-                if guard != Guard::None {
-                    osc_prefix = None;
-                    sixel = None;
-                    if seq_start.is_some() {
-                        guarded = true;
-                    }
-                }
-            }
-        }
-
-        match feed {
-            parser::Feed::SequenceComplete => {
-                if let (Some(start), Some(k)) = (seq_start, kind) {
-                    out.push(StringCandidate {
-                        start,
-                        end: i + 1,
-                        payload_start,
-                        kind: k,
-                        guarded,
-                    });
-                }
-                seq_start = None;
-                kind = None;
-                guarded = false;
-                osc_prefix = None;
-                sixel = None;
-            }
-            parser::Feed::SequenceAborted => {
-                seq_start = None;
-                kind = None;
-                guarded = false;
-                osc_prefix = None;
-                sixel = None;
-            }
-            _ => {}
-        }
-        // ESC from ESC_OSC__ESC restarts the escape in Java: any OSC prefix
-        // tracking ends with it (the re-anchor above already reset state;
-        // this mirrors `scan_segments` for the unanchored path).
-        if prev_state == parser::ESC_OSC__ESC && b == 0x1B {
-            osc_prefix = None;
-        }
-    }
-    out
+    scan_chunk(data, java_state, utf8_to_follow, dcs_esc_pending).2
 }
 
 /// Applies one completed, unguarded, in-chunk string sequence (payload bytes
@@ -1653,8 +1756,12 @@ fn apply_string_sequence(
     let Ok(arr) = env.new_byte_array(bytes.len() as i32) else {
         return Err(CopyFail::PreCall);
     };
-    let jbytes: Vec<i8> = bytes.iter().map(|b| *b as i8).collect();
-    if env.set_byte_array_region(&arr, 0, &jbytes).is_err() {
+    // SAFETY: `i8` and `u8` have the same size and alignment, and
+    // `set_byte_array_region` only reads the slice (reinterpreting each byte
+    // as the signed Java byte, exactly the old `*b as i8` collect produced).
+    let jbytes: &[i8] =
+        unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, bytes.len()) };
+    if env.set_byte_array_region(&arr, 0, jbytes).is_err() {
         let _ = env.delete_local_ref(arr);
         return Err(CopyFail::PreCall);
     }
@@ -1723,57 +1830,182 @@ fn delegate_fail_return(env: &mut JNIEnv, fail: CopyFail, started: bool) -> jboo
     }
 }
 
-/// Delegates one byte range to Java through a single-segment `applySegments`
-/// call on a copy (the original array may not be started from: `applySegments`
-/// always begins at offset 0). Failures are split by [`CopyFail`]: allocation
+/// A contiguous byte region of the current chunk accumulated for one batched
+/// `applySegments` flush: `segs` (signed lengths, partitioning
+/// `data[start..end]`) are delegated ranges not yet sent to Java. Appends must
+/// be contiguous with the region (the dispatch walks the chunk in order, and
+/// every native application is preceded by a flush, so a fresh region always
+/// starts after the last applied byte); the debug assertion pins that.
+#[derive(Default)]
+struct Pending {
+    segs: Vec<i32>,
+    start: usize,
+    end: usize,
+}
+
+impl Pending {
+    fn empty() -> Self {
+        Self::default()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.segs.is_empty()
+    }
+
+    /// Appends one signed segment `[start, start + |seg|)` to the region.
+    fn push(&mut self, start: usize, seg: i32) {
+        debug_assert!(seg != 0);
+        if self.segs.is_empty() {
+            self.start = start;
+        } else {
+            debug_assert_eq!(self.end, start, "pending appends must be contiguous");
+        }
+        self.end = start + seg.unsigned_abs() as usize;
+        self.segs.push(seg);
+    }
+
+    fn clear(&mut self) {
+        self.segs.clear();
+        self.start = 0;
+        self.end = 0;
+    }
+}
+
+/// Delegates one contiguous byte region of the original chunk buffer to Java
+/// through a single `applySegments(byte[], int, int[])` call — no byte-slice
+/// copy (the caller passes the original `JByteArray` unpinned and only the
+/// segment plan is allocated). Failures are split by [`CopyFail`]: allocation
 /// and set-region failures are pre-call (Java ran nothing); only the
 /// invocation itself is a call failure.
-fn apply_segments_copy(
+fn apply_segments_range(
     env: &mut JNIEnv,
     emu: &JObject,
     apply_id: JMethodID,
-    bytes: &[u8],
-    segment: i32,
+    buffer: &JByteArray,
+    offset: i32,
+    segments: &[i32],
 ) -> Result<(), CopyFail> {
-    let Ok(arr) = env.new_byte_array(bytes.len() as i32) else {
-        return Err(CopyFail::PreCall);
-    };
-    let jbytes: Vec<i8> = bytes.iter().map(|b| *b as i8).collect();
-    if env.set_byte_array_region(&arr, 0, &jbytes).is_err() {
-        let _ = env.delete_local_ref(arr);
-        return Err(CopyFail::PreCall);
+    if segments.is_empty() {
+        return Ok(());
     }
-    let seg_array = match env.new_int_array(1) {
+    let seg_array = match env.new_int_array(segments.len() as i32) {
         Ok(a) => a,
-        Err(_) => {
-            let _ = env.delete_local_ref(arr);
-            return Err(CopyFail::PreCall);
-        }
+        Err(_) => return Err(CopyFail::PreCall),
     };
-    if env.set_int_array_region(&seg_array, 0, &[segment]).is_err() {
-        let _ = env.delete_local_ref(arr);
+    if env.set_int_array_region(&seg_array, 0, segments).is_err() {
         let _ = env.delete_local_ref(seg_array);
         return Err(CopyFail::PreCall);
     }
-    // SAFETY: `apply_id` is applySegments(byte[], int[]) of this class, and the
-    // arguments match its signature.
+    // SAFETY: `apply_id` is applySegments(byte[], int, int[]) of this class, and
+    // the arguments match its signature (`segments` partitions the buffer range
+    // starting at `offset`).
     let r = unsafe {
         env.call_method_unchecked(
             emu,
             apply_id,
             ReturnType::Primitive(Primitive::Void),
             &[
-                JValue::Object(&arr).as_jni(),
+                JValue::Object(buffer).as_jni(),
+                JValue::Int(offset).as_jni(),
                 JValue::Object(&seg_array).as_jni(),
             ],
         )
     };
-    let _ = env.delete_local_ref(arr);
     let _ = env.delete_local_ref(seg_array);
     // On call failure the exception stays pending and propagates exactly as
     // the pre-change code left it (return 1, at-most-once); never cleared
-    // here, because Java may have applied a prefix of this segment already.
+    // here, because Java may have applied a prefix of this region already.
     r.map(|_| ()).map_err(|_| CopyFail::CallFailed)
+}
+
+/// Flushes the accumulated delegated region to Java in one call, when non-empty.
+/// On success the region is marked started and the mirrored CSI state is
+/// invalidated (the delegated bytes may have moved the cursor or changed the
+/// style/margins in Java). On failure nothing is cleared or marked and the
+/// caller routes through [`delegate_fail_return`].
+#[allow(clippy::too_many_arguments)]
+fn flush_pending(
+    env: &mut JNIEnv,
+    emu: &JObject,
+    apply_id: JMethodID,
+    buffer: &JByteArray,
+    pending: &mut Pending,
+    st: &mut RunState,
+    started: &mut bool,
+) -> Result<(), CopyFail> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    apply_segments_range(
+        env,
+        emu,
+        apply_id,
+        buffer,
+        pending.start as i32,
+        &pending.segs,
+    )?;
+    pending.clear();
+    *started = true;
+    invalidate_csi_state(st);
+    Ok(())
+}
+
+/// Appends one delegated range `[start, start + |seg|)` to the pending region
+/// instead of calling Java immediately. The dispatch is sequential, so the
+/// range is contiguous by construction; a gap (which would mean a bug) first
+/// flushes the region so byte order can never be corrupted silently.
+#[allow(clippy::too_many_arguments)]
+fn append_pending(
+    env: &mut JNIEnv,
+    emu: &JObject,
+    apply_id: JMethodID,
+    buffer: &JByteArray,
+    pending: &mut Pending,
+    st: &mut RunState,
+    started: &mut bool,
+    start: usize,
+    seg: i32,
+) -> Result<(), CopyFail> {
+    if !pending.is_empty() && pending.end != start {
+        flush_pending(env, emu, apply_id, buffer, pending, st, started)?;
+    }
+    pending.push(start, seg);
+    Ok(())
+}
+
+/// The guards Java's `applySegments` checks before handing a positive run to
+/// `nativeRunCells`, replicated in Rust so a run can be applied directly
+/// (no Java roundtrip): the current style (via the mirrored SGR fields and
+/// `encode_style`, as `getStyle()` computes it) must not be a terminal
+/// bitmap, line-drawing G0/G1 must be off, and insert mode must be off. Any
+/// read failure (incl. a missing optional field) returns `None`, and the
+/// caller delegates the run whole as a pending positive segment instead.
+fn direct_run_style(env: &mut JNIEnv, emu: &JObject, ids: &Ids, st: &mut RunState) -> Option<i64> {
+    if !ensure_style(env, emu, ids, st) {
+        return None;
+    }
+    let style = parser::encode_style(st.fore, st.back, st.effect);
+    // TextStyle.TERMINAL_BITMAP (1 << 15) in the encoded style.
+    if style & (1 << 15) != 0 {
+        return None;
+    }
+    if !st.mode_guards_loaded {
+        let (Some(g0), Some(g1), Some(insert)) = (
+            ids.use_line_drawing_g0.and_then(|id| get_z(env, emu, id)),
+            ids.use_line_drawing_g1.and_then(|id| get_z(env, emu, id)),
+            ids.insert_mode.and_then(|id| get_z(env, emu, id)),
+        ) else {
+            return None;
+        };
+        st.line_drawing_g0 = g0;
+        st.line_drawing_g1 = g1;
+        st.insert_mode = insert;
+        st.mode_guards_loaded = true;
+    }
+    if st.line_drawing_g0 || st.line_drawing_g1 || st.insert_mode {
+        return None;
+    }
+    Some(style)
 }
 
 /// Writes the mirrored cursor (and any pending inline-scroll fields) back to Java so a
@@ -2101,6 +2333,366 @@ fn apply_scroll(
 /// is handed back to Java (`emitCodePoint` / `processCodePoint` / `emitAsciiRunSlow`), after
 /// which the local state is re-read. Returns the number of bytes processed; Java finishes the
 /// rest with `processCodePoint`.
+///
+/// This is the shared body behind `nativeRunCells` and (since the Phase 1
+/// optimization) the direct positive runs in `nativeAppend`, which call it on
+/// the chunk slice with the chunk's original buffer offset. It takes the
+/// buffer alongside the byte slice because the wide-row fallback
+/// (`emitAsciiRunSlow`) must hand Java the original array and offset.
+#[allow(clippy::too_many_arguments)]
+fn run_cells_inner(
+    env: &mut JNIEnv,
+    emu: &JObject,
+    ids: &Ids,
+    buffer: &JByteArray,
+    bytes: &[u8],
+    buf_offset: usize,
+    style: jlong,
+) -> i32 {
+    let len = bytes.len();
+    if len == 0 {
+        return 0;
+    }
+    let Some(screen) = get_o(env, emu, ids.screen) else {
+        return 0;
+    };
+    let Some(lines_obj) = get_o(env, &screen, ids.lines) else {
+        let _ = env.delete_local_ref(screen);
+        return 0;
+    };
+    let lines = JObjectArray::from(lines_obj);
+    let mut st = RunState::default();
+    read_state(env, emu, ids, &screen, &mut st);
+    if st.total_rows <= 0 || st.right <= 1 {
+        let _ = env.delete_local_ref(screen);
+        let _ = env.delete_local_ref(lines);
+        return 0;
+    }
+
+    let mut cache = RowCache::empty();
+    let mut i = 0usize;
+    let mut last_written: Option<u8> = None;
+    let mut dirty = false;
+
+    'outer: while i < len {
+        let b = bytes[i];
+        if b == b'\r' {
+            // Ground-state CR: setCursorCol(mLeftMargin), which also clears the wrap flag.
+            ensure_margins(env, emu, ids, &mut st);
+            st.col = st.left;
+            st.about = false;
+            dirty = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\n' || b == 0x0B || b == 0x0C {
+            ensure_margins(env, emu, ids, &mut st);
+            match linefeed_action(st.row, st.emu_rows, st.bottom) {
+                Linefeed::MoveRow(new_row) => {
+                    st.row = new_row;
+                    st.about = false;
+                    dirty = true;
+                }
+                Linefeed::Nothing => {}
+                Linefeed::ScrollThenRow(new_row) => {
+                    match scroll_precheck(env, emu, &screen, &lines, ids, &mut st) {
+                        Some((blank_obj, new_first)) => {
+                            let ok = apply_scroll(env, ids, &mut st, &blank_obj, new_first, style);
+                            cache.invalidate(env);
+                            st.row = new_row;
+                            st.about = false;
+                            dirty = true;
+                            if ok {
+                                seed_row_cache(env, blank_obj, ids, &st, &mut cache);
+                            } else {
+                                let _ = env.delete_local_ref(blank_obj);
+                                // The scroll is applied; consume this byte rather than redo it.
+                                i += 1;
+                                break 'outer;
+                            }
+                        }
+                        None => {
+                            flush_cursor(env, emu, &screen, ids, &mut st, last_written);
+                            // SAFETY: `ids.process_cp` is processCodePoint(int) of this class.
+                            let r = unsafe {
+                                env.call_method_unchecked(
+                                    emu,
+                                    ids.process_cp,
+                                    ReturnType::Primitive(Primitive::Void),
+                                    &[JValue::Int(b as i32).as_jni()],
+                                )
+                            };
+                            if r.is_err() {
+                                break 'outer;
+                            }
+                            read_state_after_delegate(env, emu, ids, &screen, &mut st);
+                            cache.invalidate(env);
+                            dirty = false;
+                        }
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if !is_printable(b) {
+            // Not a fast byte: the scanner never puts these in a run, so stop here.
+            break;
+        }
+        if st.col < 0 || st.col > st.right - 1 {
+            flush_cursor(env, emu, &screen, ids, &mut st, last_written);
+            // SAFETY: `ids.emit` is emitCodePoint(int) of this class, called with one code point.
+            let r = unsafe {
+                env.call_method_unchecked(
+                    emu,
+                    ids.emit,
+                    ReturnType::Primitive(Primitive::Void),
+                    &[JValue::Int(b as i32).as_jni()],
+                )
+            };
+            if r.is_err() {
+                break 'outer;
+            }
+            read_state_after_delegate(env, emu, ids, &screen, &mut st);
+            cache.invalidate(env);
+            last_written = None;
+            dirty = false;
+            i += 1;
+            continue;
+        }
+        if st.col == st.right - 1 {
+            ensure_autowrap(env, emu, ids, &mut st);
+        }
+        if st.autowrap && st.about && st.col == st.right - 1 {
+            // Pending wrap: setLineWrap, back to the left margin, down one row or a scroll,
+            // exactly as emitCodePoint does before writing this character.
+            ensure_margins(env, emu, ids, &mut st);
+            let needs_scroll = !(st.row + 1 < st.bottom);
+            let mut pending_blank = None;
+            if needs_scroll {
+                pending_blank = scroll_precheck(env, emu, &screen, &lines, ids, &mut st);
+                if pending_blank.is_none() {
+                    flush_cursor(env, emu, &screen, ids, &mut st, last_written);
+                    // SAFETY: `ids.emit` is emitCodePoint(int) of this class.
+                    let r = unsafe {
+                        env.call_method_unchecked(
+                            emu,
+                            ids.emit,
+                            ReturnType::Primitive(Primitive::Void),
+                            &[JValue::Int(b as i32).as_jni()],
+                        )
+                    };
+                    if r.is_err() {
+                        break 'outer;
+                    }
+                    read_state_after_delegate(env, emu, ids, &screen, &mut st);
+                    cache.invalidate(env);
+                    last_written = None;
+                    dirty = false;
+                    i += 1;
+                    continue;
+                }
+            }
+            match fetch_row(env, &lines, ids, &st, &mut cache) {
+                Fetch::Ready | Fetch::Wide => {
+                    if let Some(row_obj) = cache.obj.as_ref() {
+                        set_z(env, row_obj, ids.line_wrap, true);
+                    }
+                }
+                Fetch::Null | Fetch::Error => {
+                    if let Some((blank_obj, _)) = pending_blank.take() {
+                        let _ = env.delete_local_ref(blank_obj);
+                    }
+                    flush_cursor(env, emu, &screen, ids, &mut st, last_written);
+                    // SAFETY: `ids.emit` is emitCodePoint(int) of this class.
+                    let r = unsafe {
+                        env.call_method_unchecked(
+                            emu,
+                            ids.emit,
+                            ReturnType::Primitive(Primitive::Void),
+                            &[JValue::Int(b as i32).as_jni()],
+                        )
+                    };
+                    if r.is_err() {
+                        break 'outer;
+                    }
+                    read_state_after_delegate(env, emu, ids, &screen, &mut st);
+                    cache.invalidate(env);
+                    last_written = None;
+                    dirty = false;
+                    i += 1;
+                    continue;
+                }
+            }
+            st.col = st.left;
+            st.about = false;
+            dirty = true;
+            if needs_scroll {
+                let (blank_obj, new_first) = pending_blank.take().unwrap();
+                let ok = apply_scroll(env, ids, &mut st, &blank_obj, new_first, style);
+                cache.invalidate(env);
+                if ok {
+                    seed_row_cache(env, blank_obj, ids, &st, &mut cache);
+                } else {
+                    let _ = env.delete_local_ref(blank_obj);
+                    // Scroll applied but the blanking failed: Java writes this character at
+                    // the flushed post-wrap cursor.
+                    break 'outer;
+                }
+            } else {
+                st.row += 1;
+                cache.invalidate(env);
+            }
+            // Fall through and write the character at the new cursor position, unless the
+            // wrap landed outside the writable range (only possible with exotic margins):
+            // Java's emitCodePoint then writes (or throws) from the flushed position.
+            if st.col < 0 || st.col > st.right - 1 || st.row < 0 || st.row >= st.emu_rows {
+                flush_cursor(env, emu, &screen, ids, &mut st, last_written);
+                // SAFETY: `ids.emit` is emitCodePoint(int) of this class.
+                let r = unsafe {
+                    env.call_method_unchecked(
+                        emu,
+                        ids.emit,
+                        ReturnType::Primitive(Primitive::Void),
+                        &[JValue::Int(b as i32).as_jni()],
+                    )
+                };
+                if r.is_err() {
+                    break 'outer;
+                }
+                read_state_after_delegate(env, emu, ids, &screen, &mut st);
+                cache.invalidate(env);
+                last_written = None;
+                dirty = false;
+                i += 1;
+                continue;
+            }
+        } else if st.about && st.col == st.right - 1 && !st.autowrap {
+            // Pending wrap with autowrap off: Java writes over the last column and keeps the
+            // flag. Hand the character over rather than guess at the invariant.
+            flush_cursor(env, emu, &screen, ids, &mut st, last_written);
+            // SAFETY: `ids.emit` is emitCodePoint(int) of this class.
+            let r = unsafe {
+                env.call_method_unchecked(
+                    emu,
+                    ids.emit,
+                    ReturnType::Primitive(Primitive::Void),
+                    &[JValue::Int(b as i32).as_jni()],
+                )
+            };
+            if r.is_err() {
+                break 'outer;
+            }
+            read_state_after_delegate(env, emu, ids, &screen, &mut st);
+            cache.invalidate(env);
+            last_written = None;
+            dirty = false;
+            i += 1;
+            continue;
+        }
+        match fetch_row(env, &lines, ids, &st, &mut cache) {
+            Fetch::Ready => {}
+            Fetch::Wide => {
+                // The row takes the slow setChar path: hand the printable sub-run (up to the
+                // next control byte) to Java in one call, then carry on.
+                let mut j = i;
+                while j < len && is_printable(bytes[j]) {
+                    j += 1;
+                }
+                flush_cursor(env, emu, &screen, ids, &mut st, last_written);
+                // SAFETY: `ids.slow` is emitAsciiRunSlow(byte[], int, int) of this class, and
+                // the range is inside the array.
+                let r = unsafe {
+                    env.call_method_unchecked(
+                        emu,
+                        ids.slow,
+                        ReturnType::Primitive(Primitive::Void),
+                        &[
+                            JValue::Object(buffer).as_jni(),
+                            JValue::Int((buf_offset + i) as i32).as_jni(),
+                            JValue::Int((j - i) as i32).as_jni(),
+                        ],
+                    )
+                };
+                if r.is_err() {
+                    break 'outer;
+                }
+                read_state_after_delegate(env, emu, ids, &screen, &mut st);
+                cache.invalidate(env);
+                last_written = None;
+                dirty = false;
+                i = j;
+                continue;
+            }
+            Fetch::Null => {
+                // Not allocated yet: let Java allocate through setChar.
+                flush_cursor(env, emu, &screen, ids, &mut st, last_written);
+                // SAFETY: `ids.emit` is emitCodePoint(int) of this class.
+                let r = unsafe {
+                    env.call_method_unchecked(
+                        emu,
+                        ids.emit,
+                        ReturnType::Primitive(Primitive::Void),
+                        &[JValue::Int(b as i32).as_jni()],
+                    )
+                };
+                if r.is_err() {
+                    break 'outer;
+                }
+                read_state_after_delegate(env, emu, ids, &screen, &mut st);
+                cache.invalidate(env);
+                last_written = None;
+                dirty = false;
+                i += 1;
+                continue;
+            }
+            Fetch::Error => break,
+        }
+        if st.col == st.right - 1 {
+            // The last column: write it and arm (or keep cleared) the pending-wrap flag,
+            // exactly as emitCodePoint leaves it for a width-1 character.
+            if !write_cells(env, &cache, st.col, &[b], style) {
+                break;
+            }
+            st.about = st.autowrap;
+            last_written = Some(b);
+            dirty = true;
+            i += 1;
+            continue;
+        }
+        // Batch: write up to (not including) the last column, stopping at a control byte.
+        let max_n = (st.right - 1 - st.col) as usize;
+        let mut n = max_n.min(len - i);
+        let mut k = 0usize;
+        while k < n && is_printable(bytes[i + k]) {
+            k += 1;
+        }
+        n = k;
+        if n == 0 {
+            break;
+        }
+        if !write_cells(env, &cache, st.col, &bytes[i..i + n], style) {
+            break;
+        }
+        st.about = false;
+        last_written = Some(bytes[i + n - 1]);
+        dirty = true;
+        st.col += n as i32;
+        i += n;
+    }
+    if dirty {
+        flush_cursor(env, emu, &screen, ids, &mut st, last_written);
+    }
+    cache.invalidate(env);
+    let _ = env.delete_local_ref(screen);
+    let _ = env.delete_local_ref(lines);
+    i as i32
+}
+
+/// Thin JNI entry over [`run_cells_inner`]: copies the requested slice out
+/// under the pin exactly as before (the pin is released before any Java call)
+/// and hands the owned bytes plus the original buffer/offset to the shared
+/// body, so its pinning behaviour and Java-callback count are unchanged.
 #[no_mangle]
 pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeRunCells<'local>(
     mut env: JNIEnv<'local>,
@@ -2137,342 +2729,7 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeRunCells<'loc
         }
     };
 
-    let Some(screen) = get_o(&mut env, &emulator, ids.screen) else {
-        return 0;
-    };
-    let Some(lines_obj) = get_o(&mut env, &screen, ids.lines) else {
-        let _ = env.delete_local_ref(screen);
-        return 0;
-    };
-    let lines = JObjectArray::from(lines_obj);
-    let mut st = RunState::default();
-    read_state(&mut env, &emulator, &ids, &screen, &mut st);
-    if st.total_rows <= 0 || st.right <= 1 {
-        let _ = env.delete_local_ref(screen);
-        let _ = env.delete_local_ref(lines);
-        return 0;
-    }
-
-    let mut cache = RowCache::empty();
-    let mut i = 0usize;
-    let mut last_written: Option<u8> = None;
-    let mut dirty = false;
-
-    'outer: while i < len {
-        let b = data[i];
-        if b == b'\r' {
-            // Ground-state CR: setCursorCol(mLeftMargin), which also clears the wrap flag.
-            ensure_margins(&mut env, &emulator, &ids, &mut st);
-            st.col = st.left;
-            st.about = false;
-            dirty = true;
-            i += 1;
-            continue;
-        }
-        if b == b'\n' || b == 0x0B || b == 0x0C {
-            ensure_margins(&mut env, &emulator, &ids, &mut st);
-            match linefeed_action(st.row, st.emu_rows, st.bottom) {
-                Linefeed::MoveRow(new_row) => {
-                    st.row = new_row;
-                    st.about = false;
-                    dirty = true;
-                }
-                Linefeed::Nothing => {}
-                Linefeed::ScrollThenRow(new_row) => {
-                    match scroll_precheck(&mut env, &emulator, &screen, &lines, &ids, &mut st) {
-                        Some((blank_obj, new_first)) => {
-                            let ok =
-                                apply_scroll(&mut env, &ids, &mut st, &blank_obj, new_first, style);
-                            cache.invalidate(&env);
-                            st.row = new_row;
-                            st.about = false;
-                            dirty = true;
-                            if ok {
-                                seed_row_cache(&mut env, blank_obj, &ids, &st, &mut cache);
-                            } else {
-                                let _ = env.delete_local_ref(blank_obj);
-                                // The scroll is applied; consume this byte rather than redo it.
-                                i += 1;
-                                break 'outer;
-                            }
-                        }
-                        None => {
-                            flush_cursor(&mut env, &emulator, &screen, &ids, &mut st, last_written);
-                            // SAFETY: `ids.process_cp` is processCodePoint(int) of this class.
-                            let r = unsafe {
-                                env.call_method_unchecked(
-                                    &emulator,
-                                    ids.process_cp,
-                                    ReturnType::Primitive(Primitive::Void),
-                                    &[JValue::Int(b as i32).as_jni()],
-                                )
-                            };
-                            if r.is_err() {
-                                break 'outer;
-                            }
-                            read_state_after_delegate(&mut env, &emulator, &ids, &screen, &mut st);
-                            cache.invalidate(&env);
-                            dirty = false;
-                        }
-                    }
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if !is_printable(b) {
-            // Not a fast byte: the scanner never puts these in a run, so stop here.
-            break;
-        }
-        if st.col < 0 || st.col > st.right - 1 {
-            flush_cursor(&mut env, &emulator, &screen, &ids, &mut st, last_written);
-            // SAFETY: `ids.emit` is emitCodePoint(int) of this class, called with one code point.
-            let r = unsafe {
-                env.call_method_unchecked(
-                    &emulator,
-                    ids.emit,
-                    ReturnType::Primitive(Primitive::Void),
-                    &[JValue::Int(b as i32).as_jni()],
-                )
-            };
-            if r.is_err() {
-                break 'outer;
-            }
-            read_state_after_delegate(&mut env, &emulator, &ids, &screen, &mut st);
-            cache.invalidate(&env);
-            last_written = None;
-            dirty = false;
-            i += 1;
-            continue;
-        }
-        if st.col == st.right - 1 {
-            ensure_autowrap(&mut env, &emulator, &ids, &mut st);
-        }
-        if st.autowrap && st.about && st.col == st.right - 1 {
-            // Pending wrap: setLineWrap, back to the left margin, down one row or a scroll,
-            // exactly as emitCodePoint does before writing this character.
-            ensure_margins(&mut env, &emulator, &ids, &mut st);
-            let needs_scroll = !(st.row + 1 < st.bottom);
-            let mut pending_blank = None;
-            if needs_scroll {
-                pending_blank =
-                    scroll_precheck(&mut env, &emulator, &screen, &lines, &ids, &mut st);
-                if pending_blank.is_none() {
-                    flush_cursor(&mut env, &emulator, &screen, &ids, &mut st, last_written);
-                    // SAFETY: `ids.emit` is emitCodePoint(int) of this class.
-                    let r = unsafe {
-                        env.call_method_unchecked(
-                            &emulator,
-                            ids.emit,
-                            ReturnType::Primitive(Primitive::Void),
-                            &[JValue::Int(b as i32).as_jni()],
-                        )
-                    };
-                    if r.is_err() {
-                        break 'outer;
-                    }
-                    read_state_after_delegate(&mut env, &emulator, &ids, &screen, &mut st);
-                    cache.invalidate(&env);
-                    last_written = None;
-                    dirty = false;
-                    i += 1;
-                    continue;
-                }
-            }
-            match fetch_row(&mut env, &lines, &ids, &st, &mut cache) {
-                Fetch::Ready | Fetch::Wide => {
-                    if let Some(row_obj) = cache.obj.as_ref() {
-                        set_z(&mut env, row_obj, ids.line_wrap, true);
-                    }
-                }
-                Fetch::Null | Fetch::Error => {
-                    if let Some((blank_obj, _)) = pending_blank.take() {
-                        let _ = env.delete_local_ref(blank_obj);
-                    }
-                    flush_cursor(&mut env, &emulator, &screen, &ids, &mut st, last_written);
-                    // SAFETY: `ids.emit` is emitCodePoint(int) of this class.
-                    let r = unsafe {
-                        env.call_method_unchecked(
-                            &emulator,
-                            ids.emit,
-                            ReturnType::Primitive(Primitive::Void),
-                            &[JValue::Int(b as i32).as_jni()],
-                        )
-                    };
-                    if r.is_err() {
-                        break 'outer;
-                    }
-                    read_state_after_delegate(&mut env, &emulator, &ids, &screen, &mut st);
-                    cache.invalidate(&env);
-                    last_written = None;
-                    dirty = false;
-                    i += 1;
-                    continue;
-                }
-            }
-            st.col = st.left;
-            st.about = false;
-            dirty = true;
-            if needs_scroll {
-                let (blank_obj, new_first) = pending_blank.take().unwrap();
-                let ok = apply_scroll(&mut env, &ids, &mut st, &blank_obj, new_first, style);
-                cache.invalidate(&env);
-                if ok {
-                    seed_row_cache(&mut env, blank_obj, &ids, &st, &mut cache);
-                } else {
-                    let _ = env.delete_local_ref(blank_obj);
-                    // Scroll applied but the blanking failed: Java writes this character at
-                    // the flushed post-wrap cursor.
-                    break 'outer;
-                }
-            } else {
-                st.row += 1;
-                cache.invalidate(&env);
-            }
-            // Fall through and write the character at the new cursor position, unless the
-            // wrap landed outside the writable range (only possible with exotic margins):
-            // Java's emitCodePoint then writes (or throws) from the flushed position.
-            if st.col < 0 || st.col > st.right - 1 || st.row < 0 || st.row >= st.emu_rows {
-                flush_cursor(&mut env, &emulator, &screen, &ids, &mut st, last_written);
-                // SAFETY: `ids.emit` is emitCodePoint(int) of this class.
-                let r = unsafe {
-                    env.call_method_unchecked(
-                        &emulator,
-                        ids.emit,
-                        ReturnType::Primitive(Primitive::Void),
-                        &[JValue::Int(b as i32).as_jni()],
-                    )
-                };
-                if r.is_err() {
-                    break 'outer;
-                }
-                read_state_after_delegate(&mut env, &emulator, &ids, &screen, &mut st);
-                cache.invalidate(&env);
-                last_written = None;
-                dirty = false;
-                i += 1;
-                continue;
-            }
-        } else if st.about && st.col == st.right - 1 && !st.autowrap {
-            // Pending wrap with autowrap off: Java writes over the last column and keeps the
-            // flag. Hand the character over rather than guess at the invariant.
-            flush_cursor(&mut env, &emulator, &screen, &ids, &mut st, last_written);
-            // SAFETY: `ids.emit` is emitCodePoint(int) of this class.
-            let r = unsafe {
-                env.call_method_unchecked(
-                    &emulator,
-                    ids.emit,
-                    ReturnType::Primitive(Primitive::Void),
-                    &[JValue::Int(b as i32).as_jni()],
-                )
-            };
-            if r.is_err() {
-                break 'outer;
-            }
-            read_state_after_delegate(&mut env, &emulator, &ids, &screen, &mut st);
-            cache.invalidate(&env);
-            last_written = None;
-            dirty = false;
-            i += 1;
-            continue;
-        }
-        match fetch_row(&mut env, &lines, &ids, &st, &mut cache) {
-            Fetch::Ready => {}
-            Fetch::Wide => {
-                // The row takes the slow setChar path: hand the printable sub-run (up to the
-                // next control byte) to Java in one call, then carry on.
-                let mut j = i;
-                while j < len && is_printable(data[j]) {
-                    j += 1;
-                }
-                flush_cursor(&mut env, &emulator, &screen, &ids, &mut st, last_written);
-                // SAFETY: `ids.slow` is emitAsciiRunSlow(byte[], int, int) of this class, and
-                // the range is inside the array.
-                let r = unsafe {
-                    env.call_method_unchecked(
-                        &emulator,
-                        ids.slow,
-                        ReturnType::Primitive(Primitive::Void),
-                        &[
-                            JValue::Object(&buffer).as_jni(),
-                            JValue::Int((off + i) as i32).as_jni(),
-                            JValue::Int((j - i) as i32).as_jni(),
-                        ],
-                    )
-                };
-                if r.is_err() {
-                    break 'outer;
-                }
-                read_state_after_delegate(&mut env, &emulator, &ids, &screen, &mut st);
-                cache.invalidate(&env);
-                last_written = None;
-                dirty = false;
-                i = j;
-                continue;
-            }
-            Fetch::Null => {
-                // Not allocated yet: let Java allocate through setChar.
-                flush_cursor(&mut env, &emulator, &screen, &ids, &mut st, last_written);
-                // SAFETY: `ids.emit` is emitCodePoint(int) of this class.
-                let r = unsafe {
-                    env.call_method_unchecked(
-                        &emulator,
-                        ids.emit,
-                        ReturnType::Primitive(Primitive::Void),
-                        &[JValue::Int(b as i32).as_jni()],
-                    )
-                };
-                if r.is_err() {
-                    break 'outer;
-                }
-                read_state_after_delegate(&mut env, &emulator, &ids, &screen, &mut st);
-                cache.invalidate(&env);
-                last_written = None;
-                dirty = false;
-                i += 1;
-                continue;
-            }
-            Fetch::Error => break,
-        }
-        if st.col == st.right - 1 {
-            // The last column: write it and arm (or keep cleared) the pending-wrap flag,
-            // exactly as emitCodePoint leaves it for a width-1 character.
-            if !write_cells(&mut env, &cache, st.col, &[b], style) {
-                break;
-            }
-            st.about = st.autowrap;
-            last_written = Some(b);
-            dirty = true;
-            i += 1;
-            continue;
-        }
-        // Batch: write up to (not including) the last column, stopping at a control byte.
-        let max_n = (st.right - 1 - st.col) as usize;
-        let mut n = max_n.min(len - i);
-        let mut k = 0usize;
-        while k < n && is_printable(data[i + k]) {
-            k += 1;
-        }
-        n = k;
-        if n == 0 {
-            break;
-        }
-        if !write_cells(&mut env, &cache, st.col, &data[i..i + n], style) {
-            break;
-        }
-        st.about = false;
-        last_written = Some(data[i + n - 1]);
-        dirty = true;
-        st.col += n as i32;
-        i += n;
-    }
-    if dirty {
-        flush_cursor(&mut env, &emulator, &screen, &ids, &mut st, last_written);
-    }
-    cache.invalidate(&env);
-    let _ = env.delete_local_ref(screen);
-    let _ = env.delete_local_ref(lines);
-    i as jint
+    run_cells_inner(&mut env, &emulator, &ids, &buffer, &data, off, style)
 }
 
 #[cfg(test)]
@@ -2941,5 +3198,20 @@ mod tests {
         // Java per-codepoint, so the sequence delegates instead of batching.
         assert!(string_candidates_of(b"\x1b\n]0;t\x07").is_empty());
         assert!(string_candidates_of(b"\x1b\xc2\x80]0;t\x07").is_empty());
+    }
+
+    #[test]
+    fn pending_region_accumulates_one_contiguous_range() {
+        let mut p = Pending::empty();
+        assert!(p.is_empty());
+        p.push(3, -2);
+        p.push(5, 4);
+        p.push(9, -1);
+        assert_eq!((p.start, p.end), (3, 10));
+        assert_eq!(p.segs, vec![-2, 4, -1]);
+        p.clear();
+        assert!(p.is_empty());
+        p.push(0, 7);
+        assert_eq!((p.start, p.end, p.segs.as_slice()), (0, 7, &[7][..]));
     }
 }

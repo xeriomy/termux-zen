@@ -700,8 +700,17 @@ public final class TerminalEmulator {
      * length is bytes for {@link #processByte}.
      */
     void applySegments(byte[] data, int[] segments) {
+        applySegments(data, 0, segments);
+    }
+
+    /**
+     * As {@link #applySegments(byte[], int[])} but the segments partition
+     * {@code data[offset .. offset + total]} instead of the whole array, so Rust
+     * can delegate ranges of its original chunk buffer without copying them.
+     */
+    void applySegments(byte[] data, int offset, int[] segments) {
         mScreen.doTerminalBitmapsGC(300000);
-        int pos = 0;
+        int pos = offset;
         for (int segment : segments) {
             if (segment > 0) {
                 int end = pos + segment;
