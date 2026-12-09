@@ -7,20 +7,27 @@
 //! grounded (`Feed::Ground`, `state == ESC_NONE` with nothing pending) while Java could still
 //! be inside a sequence. When in doubt the parser stays in-sequence.
 //!
-//! State transitions mirror `processByte`/`processCodePoint` (including `doEsc`, `doCsi` and
-//! friends) for state purposes, including the intercept order: APC is handled before the
-//! code-point switch, then NUL/BEL/BS/HT/LF/VT/FF/CR/SO/SI leave the state untouched, CAN/SUB
-//! abort, ESC restarts or enters string-escape substates, and everything else dispatches on
-//! the escape state. Two Java behaviours cannot be mirrored from `state` alone and are
-//! documented where they occur: the argument-dependent OSC/DCS fast paths collect CAN/SUB as
-//! payload (this parser mirrors the ordinary path, where they abort; APC always collects),
-//! and control-argument length overflow (which finishes a sequence in Java) is not tracked.
+//! State transitions mirror the ordinary (non-fast-path) `processByte`/`processCodePoint`
+//! paths (including `doEsc`, `doCsi` and friends) for state purposes, including the intercept
+//! order: APC is handled before the code-point switch (CAN/SUB/BEL are payload there), then
+//! NUL/BEL/BS/HT/LF/VT/FF/CR/SO/SI leave the state untouched, CAN/SUB abort, ESC restarts or
+//! enters string-escape substates, and everything else dispatches on the escape state.
+//! Control-argument length overflow (which finishes a sequence in Java) is not tracked.
 //!
-//! UTF-8 is handled at the byte level exactly as `processByte` counts `mUtf8ToFollow`: a
-//! completed character dispatches as a generic code point `>= 0x80`. Java additionally
-//! ignores decoded C1 controls (U+0080..=U+009F); reproducing that would need the decode
-//! buffer, which the fixed two-field `sync` interface does not carry, so C1 controls inside
-//! non-string states dispatch as ordinary high code points instead.
+//! Fast-path sequences are out of scope and must never be Rust-applied: OSC sequences
+//! beginning `1337;` (Java `mIsFastPathOsc`) and sixel DCS sequences (Java fast-path DCS)
+//! enter argument-dependent Java fast paths that collect CAN/SUB — and, for sixel, BEL and
+//! control bytes via `doDcs` — as payload, so Java stays in-sequence where this parser's
+//! ordinary path would abort or finish. This parser mirrors only the ordinary path for such
+//! sequences; the JNI dispatch and string-sequence tasks must detect them at the start and
+//! delegate them whole to Java (never Rust-apply, never resume on parser completion).
+//!
+//! UTF-8 assembly mirrors `processByte`, including its decode: private accumulators track the
+//! decoded value, overlong encodings dispatch as the replacement character (a generic code
+//! point `>= 0x80`), and a valid non-overlong decode in U+0080..=U+009F (a C1 control) is
+//! ignored exactly as Java does — no dispatch, escape state untouched. The one exception is a
+//! character whose prefix arrived via `sync` mid-character: the decode prefix is then unknown,
+//! so its completion is never dispatched — the parser conservatively stays in-sequence.
 
 // Nothing consumes this module until the JNI dispatch task wires `EscapeParser` into
 // `nativeAppend`; until then every item is used only by the tests below.
@@ -101,6 +108,14 @@ pub enum Feed {
 pub struct EscapeParser {
     pub state: u8,
     pub utf8_to_follow: u8,
+    /// Decoded UTF-8 value accumulated so far (lead masked as in Java's `processByte`).
+    utf8_value: u32,
+    /// Total bytes of the pending UTF-8 character seen so far (`mUtf8Index` in Java).
+    utf8_index: u8,
+    /// The pending character's prefix is unknown: it was synced in mid-character, so the
+    /// accumulators hold no decode of it. Set by `sync` with `utf8_to_follow > 0`, cleared
+    /// when a fresh lead byte starts a character.
+    utf8_unknown: bool,
 }
 
 impl EscapeParser {
@@ -108,13 +123,20 @@ impl EscapeParser {
         Self {
             state: ESC_NONE,
             utf8_to_follow: 0,
+            utf8_value: 0,
+            utf8_index: 0,
+            utf8_unknown: false,
         }
     }
 
     /// Overwrites both fields from Java's `mEscapeState`/`mUtf8ToFollow` after delegation.
+    /// Syncing mid-character marks the pending decode unknown (see the module doc).
     pub fn sync(&mut self, state: u8, utf8_to_follow: u8) {
         self.state = state;
         self.utf8_to_follow = utf8_to_follow;
+        self.utf8_value = 0;
+        self.utf8_index = 0;
+        self.utf8_unknown = utf8_to_follow > 0;
     }
 
     /// Feeds one byte, mirroring `processByte` (UTF-8 assembly) and then
@@ -122,28 +144,70 @@ impl EscapeParser {
     pub fn feed(&mut self, b: u8) -> Feed {
         if self.utf8_to_follow > 0 {
             if b & 0xC0 == 0x80 {
+                if !self.utf8_unknown {
+                    self.utf8_value = (self.utf8_value << 6) | (b & 0x3F) as u32;
+                    self.utf8_index += 1;
+                }
                 self.utf8_to_follow -= 1;
                 if self.utf8_to_follow > 0 {
                     return Feed::InSequence;
                 }
-                return self.dispatch(HIGH_CODE_POINT);
+                return self.complete_utf8();
             }
             // Not a continuation: Java drops the partial character (emitting U+FFFD, which
             // does not touch the escape state) and reprocesses this byte from scratch.
             self.utf8_to_follow = 0;
+            self.utf8_unknown = false;
+            self.utf8_index = 0;
+            self.utf8_value = 0;
         }
         if b >= 0x80 {
-            match b {
-                0xC0..=0xDF => self.utf8_to_follow = 1,
-                0xE0..=0xEF => self.utf8_to_follow = 2,
-                0xF0..=0xF7 => self.utf8_to_follow = 3,
+            // Java masks the lead byte by the total character length (2/3/4 bytes).
+            let (follow, mask) = match b {
+                0xC0..=0xDF => (1, 0x1F),
+                0xE0..=0xEF => (2, 0x0F),
+                0xF0..=0xF7 => (3, 0x07),
                 // Stray continuation or invalid lead: Java dispatches U+FFFD.
                 _ => return self.dispatch(HIGH_CODE_POINT),
-            }
+            };
+            self.utf8_to_follow = follow;
+            self.utf8_value = (b & mask) as u32;
+            self.utf8_index = 1;
+            self.utf8_unknown = false;
             Feed::InSequence
         } else {
             self.dispatch(b as u16)
         }
+    }
+
+    /// A UTF-8 character just completed (`utf8_to_follow` reached 0): decode outcome mirrors
+    /// Java — a valid C1 control is ignored with the state untouched, an unknown synced
+    /// prefix is never dispatched, and everything else (including overlong encodings, which
+    /// Java replaces with U+FFFD) dispatches as a generic code point `>= 0x80`.
+    fn complete_utf8(&mut self) -> Feed {
+        let (value, index) = (self.utf8_value, self.utf8_index);
+        let unknown = self.utf8_unknown;
+        self.utf8_value = 0;
+        self.utf8_index = 0;
+        self.utf8_unknown = false;
+        if unknown {
+            return if self.state == ESC_NONE {
+                Feed::Ground
+            } else {
+                Feed::InSequence
+            };
+        }
+        let overlong = (index == 2 && value <= 0x7F)
+            || (index == 3 && value < 0x800)
+            || (index == 4 && value < 0x1_0000);
+        if !overlong && (0x80..=0x9F).contains(&value) {
+            return if self.state == ESC_NONE {
+                Feed::Ground
+            } else {
+                Feed::InSequence
+            };
+        }
+        self.dispatch(HIGH_CODE_POINT)
     }
 
     /// The grounded-or-not result for a code point that leaves the state untouched.
@@ -790,9 +854,135 @@ mod tests {
                     SequenceComplete,
                 ],
             ),
+            // Decoded C1 controls (U+0080, U+009F) are ignored by Java: grounded stays
+            // grounded, escape states are retained.
+            ("c1 ground 80", b"\xc2\x80", &[InSequence, Ground]),
+            ("c1 ground 9f", b"\xc2\x9f", &[InSequence, Ground]),
+            // C1 inside CSI is ignored; the sequence completes only at the final byte.
+            (
+                "c1 in csi",
+                b"\x1b[3\xc2\x801m",
+                &[
+                    InSequence,
+                    InSequence,
+                    InSequence,
+                    InSequence,
+                    InSequence,
+                    InSequence,
+                    SequenceComplete,
+                ],
+            ),
+            // C1 inside the one-byte ESC state is ignored; 'c' then completes.
+            (
+                "c1 in esc",
+                b"\x1b\xc2\x9fc",
+                &[InSequence, InSequence, InSequence, SequenceComplete],
+            ),
+            // C1 inside OSC__ESC retains the pending substate; '\' still terminates.
+            (
+                "c1 in osc esc",
+                b"\x1b]0\x1b\xc2\x80\\",
+                &[
+                    InSequence,
+                    InSequence,
+                    InSequence,
+                    InSequence,
+                    InSequence,
+                    InSequence,
+                    SequenceComplete,
+                ],
+            ),
+            // C1 inside DCS with ESC pending retains the pending substate likewise.
+            (
+                "c1 in dcs pending",
+                b"\x1bPq\x1b\xc2\x80\\",
+                &[
+                    InSequence,
+                    InSequence,
+                    InSequence,
+                    InSequence,
+                    InSequence,
+                    InSequence,
+                    SequenceComplete,
+                ],
+            ),
         ];
         for &(name, bytes, expected) in cases {
             run(name, bytes, expected);
         }
+    }
+
+    #[test]
+    fn c1_inside_csi_retains_state_until_final() {
+        let mut p = EscapeParser::new();
+        for &b in b"\x1b[3" {
+            assert_eq!(p.feed(b), InSequence);
+        }
+        assert_eq!(p.state, ESC_CSI);
+        assert_eq!(p.feed(0xC2), InSequence);
+        assert_eq!(p.feed(0x80), InSequence, "C1 completion must not dispatch");
+        assert_eq!(p.state, ESC_CSI, "C1 must leave the CSI state untouched");
+        assert_eq!(p.utf8_to_follow, 0);
+        assert_eq!(p.feed(b'1'), InSequence);
+        assert_eq!(p.feed(b'm'), SequenceComplete);
+        assert_eq!(p.state, ESC_NONE);
+    }
+
+    #[test]
+    fn overlong_in_csi_dispatches_as_generic() {
+        // C0 80 decodes overlong to U+0000; Java replaces it with U+FFFD, which finishes
+        // the CSI as an unknown sequence (the generic high-code-point path).
+        let mut p = EscapeParser::new();
+        let feeds: Vec<Feed> = b"\x1b[\xc0\x80".iter().map(|&b| p.feed(b)).collect();
+        assert_eq!(
+            feeds,
+            [InSequence, InSequence, InSequence, SequenceComplete]
+        );
+        assert_eq!(p.state, ESC_NONE);
+    }
+
+    #[test]
+    fn four_byte_in_csi_dispatches_as_generic() {
+        // U+1F600 inside CSI: a generic character >= 0x80, finishing the sequence.
+        let mut p = EscapeParser::new();
+        let feeds: Vec<Feed> = b"\x1b[\xf0\x9f\x98\x80"
+            .iter()
+            .map(|&b| p.feed(b))
+            .collect();
+        assert_eq!(
+            feeds,
+            [
+                InSequence,
+                InSequence,
+                InSequence,
+                InSequence,
+                InSequence,
+                SequenceComplete
+            ]
+        );
+        assert_eq!(p.state, ESC_NONE);
+    }
+
+    #[test]
+    fn synced_mid_utf8_completion_is_not_dispatched() {
+        // Prefix unknown after sync: completion stays in-sequence, state untouched.
+        let mut p = EscapeParser::new();
+        p.sync(ESC_CSI, 1);
+        assert_eq!(p.feed(0x80), InSequence);
+        assert_eq!(p.state, ESC_CSI);
+        assert_eq!(p.utf8_to_follow, 0);
+
+        let mut p = EscapeParser::new();
+        p.sync(ESC_CSI, 2);
+        assert_eq!(p.feed(0x80), InSequence);
+        assert_eq!(p.feed(0x80), InSequence);
+        assert_eq!(p.state, ESC_CSI);
+        assert_eq!(p.utf8_to_follow, 0);
+
+        // Grounded unknown completion reports Ground (nothing pending, state untouched).
+        let mut p = EscapeParser::new();
+        p.sync(ESC_NONE, 1);
+        assert_eq!(p.feed(0x80), Ground);
+        assert_eq!(p.state, ESC_NONE);
     }
 }
