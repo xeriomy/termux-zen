@@ -55,6 +55,13 @@ Where the port stands (2026-12-09, Phase 1 gate):
   (ADR-008) — now solely on mixed@3000, and narrowly (0.96-0.97x across both sessions,
   up from 0.69-0.70x in ADR-014/015); the other three rows pass in both sessions.
 
+  Controller verification rerun at the fix tip (ADR-018, separate session): mixed@300
+  Java 7.15 / Rust 5.25 (0.73x; Java runs bimodal 3.6-8.0 MB/s — the 300 scale is
+  short-run/JIT-variance dominated), plain@300 8.88 / 10.80 (1.22x), mixed@3000 6.32 /
+  6.07 (0.96x), plain@3000 10.58 / 13.55 (1.28x). Mixed@3000 is therefore 0.96-0.97x in
+  three final-code sessions (0.800x in a fourth with an unusually fast Java session);
+  plain passes at both scales in every final-code session.
+
   Plain is above Java at both scales and mixed@300 passes, but mixed@3000 remains just
   below Java in steady state, so the gate fails under ADR-008. (ADR-012's engagement
   check — no `.so` on the path runs at Java speed — stands for the mechanism; Rust

@@ -435,3 +435,21 @@ Consequences:
   workload (no >16384 strings), so ADR-016's gate verdict (FAILED, mixed@3000 0.97x in its
   sessions) stands unchanged.
 
+## ADR-018: Controller final verification of the redesign (gate still FAILED, mixed@3000)
+Status: accepted (2026-12-10); supersedes nothing (ADR-016/017 numbers stand)
+Context: Independent controller rerun at the fix tip (ea2ed88d): cargo fmt/clippy clean, cargo
+test 56 passed; JVM 158/158 in Rust mode and 158/158 under the kill switch (JUnit XML counts,
+`--no-daemon` both modes — a long-lived Gradle daemon does not inherit a later
+`JAVA_TOOL_OPTIONS`, so daemon runs can silently execute the wrong mode). EmuBench interleaved
+medians over 7 runs (HANDOFF invocation): mixed@300 Java 7.15 / Rust 5.25 MB/s (0.73x; Java
+runs bimodal this session, 3.6-8.0 MB/s — short-run variance dominates the 300 scale),
+plain@300 Java 8.88 / Rust 10.80 (1.22x), mixed@3000 Java 6.32 / Rust 6.07 (0.96x),
+plain@3000 Java 10.58 / Rust 13.55 (1.28x).
+Decision: verdict unchanged — **still FAILED under ADR-008**: mixed@3000 is 0.96-0.97x in
+three final-code sessions (0.800x in a fourth with an unusually fast Java session), never
+at-or-above Java; plain passes at both scales in every final-code session (1.07-1.28x);
+mixed@300 is session-dependent (0.73x-1.34x). Recommendation recorded for the checkpoint:
+revert the Phase 1 line to the ADR-011 state (plain 1.17x / mixed ~1.0x at the ADR-011
+measurement) rather than merge a still-slower mixed steady state; the redesign commits stay
+on the branch unmerged as evidence. No Phase 2 work has started.
+
