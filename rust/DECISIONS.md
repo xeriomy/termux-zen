@@ -200,3 +200,58 @@ Consequences:
   fails. The Rust path is neither disabled nor reverted by this record; per ADR-008/ADR-009
   its disposition remains the checkpoint decision.
 
+## ADR-014: Optimization round 2 (parser ASCII fast path, inline breaks-only segments); gate still FAILED (ADR-008)
+Status: accepted (2026-12-09); supersedes ADR-013's gate verdict (ADR-012/013 numbers stand)
+Context: ADR-013's controller ablations (3000-scale) indicted two remaining costs: the parser
+walk's per-byte dispatch on ground-state ASCII (plain text), and one batched
+`applySegments` flush per line in escape-heavy output — a breaks-only CRLF segment appended
+to the pending region after each SGR reset was flushed at the next candidate evaluation
+(~108 flushes/chunk, ~1 segment each). Ablations also showed native CSI application is
+≈neutral, direct runs help, and entering the run writer per breaks segment is worse than
+delegating; the delegation-only ceiling (0.814x) meant the gap had to come from cheaper
+Rust-side work, not flush elimination alone.
+Decision: Record round 2 and this gate's outcome; do not start Phase 2.
+Consequences:
+- `EscapeParser::feed` fast path (`rust/terminal-core/src/parser.rs`): from the ground state
+  (`ESC_NONE`, no UTF-8 pending) every non-ESC byte `< 0x80` returns `Feed::Ground` with no
+  state change. Exact against the previous dispatch byte-class by byte-class: printables and
+  DEL took `dispatch_default`'s `ESC_NONE` arm, the C0 intercepts (incl. BEL/BS/HT/LF/VT/FF/
+  CR/SO/SI) took `unchanged()`, CAN/SUB in ground are no-ops, and ESC is the only ground byte
+  that changes state. One added unit test pins all 127 non-ESC ASCII bytes and the ESC
+  transition; cargo tests 55 passed (was 54).
+- Inline breaks-only segments (`inline_breaks` in `lib.rs`): a breaks-only positive segment
+  with an empty pending region (the CRLF between two escapes) is now handled in Rust without
+  a writer entry and without a Java flush — CR to the left margin, LF/VT/FF via
+  `linefeed_action` with the writer's `scroll_precheck`/`apply_scroll` inline scroll. Cursor
+  row/col and `mAboutToAutoWrap` are read fresh (the dispatch mirror may be stale), margins
+  and the scroll group are read strictly before use — the dispatch mirror never loads
+  `total_rows`, so the writer's lazy ensures alone would always fail `scroll_safe` and every
+  scrolling LF would still delegate (caught by engagement counters during this round; the
+  strict scroll-group read fixed it). Any failed read or unsafe scroll stops the loop and
+  only the unconsumed remainder delegates, so partial takes stay byte-exact. Java fields are
+  written back per byte (`flush_cursor` on scrolls, `last_emitted` untouched — Java's CR/LF
+  never write it). Leading-break prefixes of longer runs keep ADR-013 delegation; grounded
+  re-reads for CSI/string candidates are unchanged. Accepted delta, shared with ADR-011
+  mid-run breaks: the per-call `doTerminalBitmapsGC` is skipped for inlined bytes.
+- Measured micro-lever, kept: candidate ops are taken by ownership (`Option::take`) instead
+  of cloning the SGR parameter list per evaluation. Isolated bench on top of the two changes
+  above: mixed@3000 Rust median 4.26 -> 4.38 MB/s (+2.8%; ratio flat on session variance),
+  tests green. The alternative lever (skipping the grounded re-read when the walk was
+  grounded at the anchor) was not taken: its gain is two field reads per candidate and its
+  exactness rests on guard-region ordering arguments for fast-path strings, which was judged
+  too shaky for a silent-divergence risk.
+- Verified: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+  (55 passed), `cargo build`, `cargo build --release` clean; JVM suite 157/157 in Rust mode
+  and 157/157 under the kill switch (JUnit XML counts, cleanTest).
+- Gate (EmuBench, release `.so`, aarch64, interleaved medians over 7 runs; exact commands in
+  HANDOFF.md): **still FAILED under ADR-008.** Plain: Java 8.88 MB/s, Rust 9.99 MB/s at the
+  default workload (1.13x), and Java 10.72, Rust 11.51 at 10x scale (1.07x). Mixed
+  (escape-heavy): Java 3.82, Rust 3.88 at the default workload (1.02x), and Java 6.45,
+  Rust 4.50 at 10x scale (0.70x). Rust absolute medians rose at every row versus ADR-013
+  (mixed@3000 4.06 -> 4.50 MB/s; plain@3000 9.79 -> 11.51 MB/s, the parser fast path) and
+  three of four rows are now at-or-above Java, but mixed at 10x scale remains well below,
+  so the gate fails. Per-line JNI operations in the writer entry, native SGR application
+  and the inline breaks now dominate what remains. The Rust path is neither disabled nor
+  reverted by this record; per ADR-008/ADR-009 its disposition remains the checkpoint
+  decision.
+
