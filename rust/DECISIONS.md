@@ -273,3 +273,100 @@ or Phase 2's buffer ownership) rather than another dispatch tweak. The Rust path
 disabled nor reverted by this record; per ADR-008/ADR-009 its disposition remains the
 checkpoint decision. No Phase 2 work has started.
 
+## ADR-016: Chunk-scoped mirror with batched sync-out and grounded trust; gate still FAILED (ADR-008)
+Status: accepted (2026-12-10); supersedes the relevant boundary parts of ADR-010/011/012
+(mirror ownership, per-segment/per-candidate Java field traffic); ADR-013/014/015 numbers stand
+Context: ADR-015 left mixed@3000 at 0.69-0.70x with ~110 writer entries, ~208 candidate
+evaluations and (before round 2) ~108 flushes per 8 KiB chunk; the residue was per-line JNI
+operation count — writer-entry field reads, fresh cursor/margin reads per candidate, four
+field writes per SGR, per-byte write-backs in `inline_breaks`, pinned array writes per
+segment, and two grounded re-reads per candidate. Temporary counters on the ADR-015 tip
+(mixed@3000, per chunk: ~3850 field reads, ~2000 field writes, ~110 writer entries, ~157 row
+fetches, ~210 grounded re-read evaluations, ~12 flushes) confirmed reads/writes dominated.
+Decision: Record the deeper redesign and this gate's outcome; do not start Phase 2.
+Consequences:
+- Mirror ownership: `nativeAppend` owns one `RunState` (+ one buffered row cache and one
+  screen/lines ref pair) for the whole chunk, bulk-synced at chunk entry (cursor/about,
+  margins, emu dims, dec flags as one cached value, buffer dims + scroll counters, SGR
+  style, mode guards) and deleted on every return path via a wrapper/inner split.
+  `run_cells_inner` takes the chunk context instead of building fresh state per call; the
+  `nativeRunCells` entry keeps its exact semantics on a temporary context (bulk load,
+  sync-out and cleanup before it returns). Dirty groups (cursor, style, last-emitted,
+  scroll, row range) are written back only by `sync_out`, which runs before any Java call
+  that can observe terminal state — `applySegments` flushes, string payload entries,
+  erase `blockSet`/`clearTranscript`, and writer emit/process/slow delegates — and at
+  chunk end. With an exception pending `sync_out` does nothing, matching the old
+  exception exits. Writer scrolls sync out only the buffered row before
+  `scroll_precheck`/clear (a deliberate narrowing of the full sync-out rule: the precheck
+  reads only the blank row's bitmap flag at a mirror-computed ring index and
+  `TerminalRow.clear` touches only that row, so scroll scalars stay mirror-only until the
+  next full sync-out; the row itself must sync because the scroll discards its cache entry).
+- Rows: `write_cells` mutates Rust vecs with no pinning; sync-out writes only the dirty
+  column range (two region sets). Fetches copy the row arrays into the vecs (one region
+  get each, sized by the buffer column count); a seeded just-cleared row instead
+  synthesizes its blank vecs from `TerminalRow.clear`'s verified fill semantics. Wide rows
+  keep the existing `Fetch::Wide` delegation.
+- Appliers are mirror-only: `apply_cursor` strictly loads its group on first use (failed
+  load delegates the candidate whole, exception cleared, nothing mutated in Java) and
+  otherwise computes exactly as before against the mirror; SGR updates the style mirror
+  only; `inline_breaks` uses mirror cursor/margins with no per-byte Java write-back.
+  Erase syncs out, calls `blockSet` as before, then invalidates only the row cache —
+  verified in `TerminalBuffer.blockSet`/`setChar`: it writes row text/style/line-wrap
+  (allocating rows) and neither moves the emulator cursor nor changes style/margin fields.
+  ED3 `clearTranscript` additionally zeroes the main buffer's transcript counter, so it
+  also drops the counters group and marks `needs_resync`.
+- Invalidation/resync: after a dispatch-level delegation (flush, applied payload, writer
+  delegate) the row cache and every scalar group are invalidated (`needs_resync`); the
+  next mirror need bulk-resyncs from Java — syncing out any lockstep dirty updates first,
+  re-fetching screen/lines (a delegated alternate-screen switch replaces the cached refs;
+  the JVM suite caught this), and re-reading escape state/UTF-8. The two lockstep
+  exceptions that keep the mirror authoritative are the inline scroll clear (its effects
+  are applied to the mirror by `apply_scroll` before the call) and `blockSet` (above);
+  both invalidate/replace the row cache. External mutation between chunks (resize) is
+  covered by the chunk-entry fetch+bulk sync; mid-chunk external mutation is the same
+  unsynchronized race Java's own `append` loop has (`append`/`resize` are not
+  synchronized) — no locking is invented.
+- Grounded trust: candidates record whether the scan walk was grounded (ESC_NONE, no
+  UTF-8 pending) immediately before their anchoring ESC. The two per-candidate grounded
+  re-reads are skipped only when that flag holds, the pending region was empty at
+  evaluation, and no resync is owed — i.e. every byte since chunk entry/last resync was
+  Rust-applied/direct/inline in mirror lockstep, or flushed and resynced (the resync
+  itself re-reads Java escape state). With a resync owed, the bulk resync's own
+  escape-state reads decide, and a not-grounded Java delegates the candidate whole.
+  Why Java-in-sequence-but-walk-grounded cannot occur then: Java leaves the ground state
+  only by processing sequence bytes, and the only sequence bytes Java processes are
+  delegated ranges, each followed by invalidation+resync before any trust; writer
+  delegates carry only ground bytes (printable/CR/LF/slow ASCII) that return Java to
+  ESC_NONE. Guarded/fast-path strings, private/intermediate/colon CSI and
+  started-before/spanning sequences are never evaluated for native application, so
+  fast-path ordering arguments never enter. ESC-restart candidates are anchored at an
+  ESC the walk was not grounded before, so they keep the classic re-reads; C1/UTF-8
+  handling is parser-exact (pinned by the scanner tests), and the remaining overflow
+  divergences are safe-direction (a candidate whose parse Java would not reproduce is
+  delegated via `op == None`, never applied). Classes that keep re-reads or delegation
+  are exactly those: walk-ungrounded candidates, resync-owed candidates (bulk-verified),
+  guarded strings, and all pre-existing writer delegate cases.
+- Failure semantics: at-most-once `CopyFail` handling is unchanged, with one decided
+  addition — on a started PreCall failure the pending allocation exception is cleared
+  and the mirror synced out before returning 1 (the applied prefix must reach Java,
+  since returning 1 means the chunk will not be replayed; the PreCall failure applied
+  nothing in Java). CallFailed keeps its exception pending and skips the sync-out.
+- Temporary instrumentation (removed before committing; `git diff` contains none):
+  per-chunk field reads ~3850 -> ~1057 (mixed@3000) and ~2000 -> ~92 writes; writer
+  entries unchanged (~110, now near-free); row fetches ~157 -> ~71; grounded re-read
+  evaluations ~210 -> 0 (trust path; resync-owed evaluations are bulk-verified instead);
+  flush calls ~12.5/chunk unchanged. Plain@3000 reads/writes were already low and are
+  essentially unchanged in writes. Verified: cargo fmt/clippy clean, cargo test 56
+  passed (55 + one grounded-flag pin), JVM suite 157/157 in Rust mode and under the
+  kill switch (JUnit XML counts, cleanTest both modes).
+- Gate (EmuBench, release `.so`, aarch64, interleaved medians over 7 runs; exact commands
+  in HANDOFF.md): **still FAILED under ADR-008**, narrowly. Mixed: Java 4.22 MB/s, Rust
+  5.66 MB/s at the default workload (1.34x), and Java 6.27, Rust 6.06 at 10x scale
+  (0.97x). Plain: Java 9.08, Rust 10.80 at the default workload (1.19x), and Java 10.92,
+  Rust 13.51 at 10x scale (1.24x). Three of four rows pass and mixed@3000 improved from
+  0.69-0.70x (ADR-014/015) to 0.96-0.97x across two final-code sessions, but ADR-008
+  requires both workloads at both scales at-or-not-slower, so the gate fails. Per the
+  tasking for this round the redesign was not spun further after this measurement. The
+  Rust path is neither disabled nor reverted by this record; per ADR-008/ADR-009 its
+  disposition remains the checkpoint decision. No Phase 2 work has started.
+

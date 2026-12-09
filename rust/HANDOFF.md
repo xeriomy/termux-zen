@@ -22,37 +22,43 @@ Where the port stands (2026-12-09, Phase 1 gate):
   (146 baseline + 11 added in Tasks 2-4). Round 2 (ADR-014) added a ground-state ASCII fast
   path in `EscapeParser::feed` and inline handling of breaks-only segments with nothing
   pending (`inline_breaks`: CR/LF/VT/FF in Rust, writer scroll machinery, remainder
-  delegates); candidate ops are taken by ownership instead of cloned.
-- **Phase 1 gate: still FAILED (ADR-008, ADR-014, controller-verified ADR-015)** - see Measured. The Phase 1 performance
+  delegates); candidate ops are taken by ownership instead of cloned. Round 3 (ADR-016)
+  made the mirror chunk-scoped: `nativeAppend` bulk-syncs one `RunState` at chunk entry,
+  appliers/inline breaks/writer mutate only the mirror, row writes buffer in Rust vecs
+  (dirty range written back at sync-out points before any Java call that observes state,
+  and at chunk end), delegations invalidate + bulk-resync (re-fetching screen/lines, which
+  catches alternate-buffer switches), and grounded candidates skip their re-reads under
+  the lockstep conditions in ADR-016.
+- **Phase 1 gate: still FAILED (ADR-008, ADR-016)** - see Measured. The Phase 1 performance
   optimizations (ADR-013: one fused scan walk, batched zero-copy delegation, direct positive
-  runs; ADR-014: parser ASCII fast path, inline breaks-only segments) improved both
-  workloads over ADR-012 and put three of four rows at-or-above Java, but mixed@3000 still
-  trails Java, so the gate fails again. The Rust path is left as committed (not disabled,
-  not reverted); its disposition is the ADR-009 checkpoint decision. No Phase 2 work has
-  started.
+  runs; ADR-014: parser ASCII fast path, inline breaks-only segments; ADR-016: chunk-scoped
+  mirror, batched row sync-out, grounded trust) improved both workloads over ADR-012 and put
+  three of four rows at-or-above Java, but mixed@3000 still trails Java (0.97x), so the gate
+  fails again. The Rust path is left as committed (not disabled, not reverted); its
+  disposition is the ADR-009 checkpoint decision. No Phase 2 work has started.
 - **Measured** (EmuBench, release build, this aarch64 device, interleaved medians over 7 runs,
-  alternating Java/Rust; exact invocation below). This table supersedes the ADR-013 table
-  (mixed 0.98x/0.68x, plain 1.04x/0.99x at 300/3000; those numbers stand in DECISIONS.md, as
-  do the ADR-012 numbers). Pre-Phase-1 baseline (ADR-011): plain Java 10.5 MB/s, Rust 12.3
-  (1.17x); mixed Java ~5.4, Rust ~5.4 (~1.0x, Java ranged 2.7-6.9).
+  alternating Java/Rust; exact invocation below). This table supersedes the ADR-014/015
+  tables (mixed 1.02x/0.70x, plain 1.13x/1.07x at 300/3000 in ADR-014; controller rerun
+  0.95x/0.69x in ADR-015; those numbers stand in DECISIONS.md, as do the ADR-012/013
+  numbers). Pre-Phase-1 baseline (ADR-011): plain Java 10.5 MB/s, Rust 12.3 (1.17x);
+  mixed Java ~5.4, Rust ~5.4 (~1.0x, Java ranged 2.7-6.9).
 
   | Workload (EmuBench repeats) | Java median | Rust median | Ratio |
   |---|---|---|---|
-  | mixed, 300 (default, 1,056,971 bytes) | 3.82 MB/s | 3.88 MB/s | 1.02x |
-  | mixed, 3000 (10,689,303 bytes) | 6.45 MB/s | 4.50 MB/s | 0.70x |
-  | plain, 300 (418,890 bytes) | 8.88 MB/s | 9.99 MB/s | 1.13x |
-  | plain, 3000 (4,248,890 bytes) | 10.72 MB/s | 11.51 MB/s | 1.07x |
+  | mixed, 300 (default, 1,056,971 bytes) | 4.22 MB/s | 5.66 MB/s | 1.34x |
+  | mixed, 3000 (10,689,303 bytes) | 6.27 MB/s | 6.06 MB/s | 0.97x |
+  | plain, 300 (418,890 bytes) | 9.08 MB/s | 10.80 MB/s | 1.19x |
+  | plain, 3000 (4,248,890 bytes) | 10.92 MB/s | 13.51 MB/s | 1.24x |
 
-  Controller verification rerun at the same tip (ADR-015; same method, separate session):
-  mixed@300 Java 4.67 / Rust 4.42 (0.95x), plain@300 9.29 / 10.24 (1.10x), mixed@3000 6.47 /
-  4.46 (0.69x), plain@3000 10.86 / 11.68 (1.08x). Verdict unchanged: still FAILED (ADR-008) —
-  clear-cut only on mixed@3000, borderline on mixed@300 across sessions, plain passes both.
+  A second final-code session measured mixed@3000 at 0.963x (Java 6.40 / Rust 6.16) and
+  plain@3000 at 1.251x, consistent with the table. Verdict unchanged: still FAILED
+  (ADR-008) — now solely on mixed@3000, and narrowly (0.96-0.97x across both sessions,
+  up from 0.69-0.70x in ADR-014/015); the other three rows pass in both sessions.
 
-  Plain is above Java at both scales and mixed@300 is at parity, but mixed remains well
-  below Java in steady state (3000-repeat row: Rust absolute median rose from ADR-013's
-  4.06 to 4.50 MB/s), so the gate fails under ADR-008. (ADR-012's engagement check — no
-  `.so` on the path runs at Java speed — stands for the mechanism; Rust medians here differ
-  from the interleaved Java medians at every row.)
+  Plain is above Java at both scales and mixed@300 passes, but mixed@3000 remains just
+  below Java in steady state, so the gate fails under ADR-008. (ADR-012's engagement
+  check — no `.so` on the path runs at Java speed — stands for the mechanism; Rust
+  medians here differ from the interleaved Java medians at every row.)
 - **Bench invocation used** (run from the repo root; compile once, then alternate the Rust and
   Java commands; `3000` rows repeat the same commands with `EmuBench 3000` /
   `EmuBench 3000 plain`):
@@ -81,6 +87,6 @@ Where the port stands (2026-12-09, Phase 1 gate):
 - **Kill switch**: `java -Dtermux.terminal.core=java ...` runs the pure Java emulator. For a
   Gradle test run, pass it through the environment so test workers inherit it:
   `JAVA_TOOL_OPTIONS=-Dtermux.terminal.core=java ./gradlew :terminal-emulator:testDebugUnitTest --offline`.
-- Read [MAP.md](MAP.md) for the unit state, [DECISIONS.md](DECISIONS.md) for ADR-014 (the
-  round-2 optimizations and the still-failed gate; ADR-013/ADR-012 record the earlier
+- Read [MAP.md](MAP.md) for the unit state, [DECISIONS.md](DECISIONS.md) for ADR-016 (the
+  chunk-mirror redesign and the still-failed gate; ADR-014/013/012 record the earlier
   rounds and numbers), and load the `rust-anything` skill for the next session.
