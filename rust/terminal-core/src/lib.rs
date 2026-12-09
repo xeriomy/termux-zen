@@ -147,6 +147,109 @@ impl SixelTracker {
     }
 }
 
+/// What Java's `processByte` dispatched to `processCodePoint` for one byte, as
+/// far as the guard trackers need it. `None` covers every byte Java collects
+/// nothing for: UTF-8 lead/continuation bytes, a completed C1 control (ignored
+/// in `processByte`), and a character whose prefix was synced in mid-character
+/// (its decode is unknown here, so it must never cancel detection).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dispatch {
+    None,
+    Ascii(u8),
+    /// A completed non-C1 character, or U+FFFD for invalid bytes: dispatched as a
+    /// generic code point `>= 0x80`, which Java collects as one (non-ASCII) char.
+    Generic,
+}
+
+/// Byte-level mirror of Java's `processByte` UTF-8 assembly, tracking what (if
+/// anything) is dispatched per byte. Independent of `EscapeParser` (which is
+/// stepped in parallel); this mirror only exists so guard detection below is fed
+/// exactly the codepoints Java dispatches — never raw bytes it does not collect.
+struct Utf8Mirror {
+    to_follow: u8,
+    value: u32,
+    index: u8,
+    /// The pending character's prefix arrived via sync: its decode is unknown.
+    unknown: bool,
+}
+
+impl Utf8Mirror {
+    fn new(to_follow: u8) -> Self {
+        Self {
+            to_follow,
+            value: 0,
+            index: 0,
+            unknown: to_follow > 0,
+        }
+    }
+
+    fn step(&mut self, b: u8) -> Dispatch {
+        if self.to_follow > 0 {
+            if b & 0xC0 == 0x80 {
+                if !self.unknown {
+                    self.value = (self.value << 6) | (b & 0x3F) as u32;
+                    self.index += 1;
+                }
+                self.to_follow -= 1;
+                if self.to_follow > 0 {
+                    return Dispatch::None;
+                }
+                if self.unknown {
+                    // Ambiguous completion (C1-ignore vs generic collect is
+                    // unknowable): dispatch `None` so trackers never cancel on it.
+                    self.unknown = false;
+                    self.value = 0;
+                    self.index = 0;
+                    return Dispatch::None;
+                }
+                let (value, index) = (self.value, self.index);
+                self.value = 0;
+                self.index = 0;
+                let overlong = (index == 2 && value <= 0x7F)
+                    || (index == 3 && value < 0x800)
+                    || (index == 4 && value < 0x1_0000);
+                if !overlong && (0x80..=0x9F).contains(&value) {
+                    return Dispatch::None; // C1: ignored, collected nothing.
+                }
+                return Dispatch::Generic;
+            }
+            // Interrupted character: Java emits U+FFFD directly (never collected)
+            // and reprocesses this byte from scratch below.
+            self.to_follow = 0;
+            self.unknown = false;
+            self.value = 0;
+            self.index = 0;
+        }
+        if b < 0x80 {
+            return Dispatch::Ascii(b);
+        }
+        let (follow, mask) = match b {
+            0xC0..=0xDF => (1, 0x1F),
+            0xE0..=0xEF => (2, 0x0F),
+            0xF0..=0xF7 => (3, 0x07),
+            _ => return Dispatch::Generic, // Stray continuation / invalid lead: U+FFFD.
+        };
+        self.to_follow = follow;
+        self.value = (b & mask) as u32;
+        self.index = 1;
+        self.unknown = false;
+        Dispatch::None
+    }
+}
+
+/// Whether `processCodePoint` intercepts this ASCII codepoint in its leading
+/// switch (NUL/BEL/BS/HT/LF/VT/FF/CR/SO/SI/CAN/SUB/ESC), so it is never collected
+/// into `mTerminalControlArgs` by the ordinary OSC/DCS dispatch. Intercepted
+/// codepoints leave escape state (and OSC/DCS pending flags) untouched, except
+/// CAN/SUB aborting and ESC's string-state handling, which the parser mirrors.
+#[inline]
+fn is_intercepted_cp(c: u8) -> bool {
+    matches!(
+        c,
+        0x00 | 0x07 | 0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x0E | 0x0F | 0x18 | 0x1A | 0x1B
+    )
+}
+
 /// The OSC payload prefix Java's fast path keys on (`OSC 1337;`, iTerm image).
 const OSC_FAST_PREFIX: &[u8] = b"1337;";
 
@@ -187,10 +290,14 @@ fn scan_segments(
     // sequence started in this chunk; `None` when not tracking (decided either way).
     let mut osc_prefix: Option<usize> = None;
     let mut sixel: Option<SixelTracker> = None;
+    let mut utf8 = Utf8Mirror::new(utf8_to_follow);
 
     let mut segments: Vec<i32> = Vec::new();
     let mut run: i32 = 0;
     for &b in data {
+        // Stepped for every byte (guarded or not) so it stays in sync with the
+        // parser; only consumed by guard detection on the unguarded path.
+        let dispatched = utf8.step(b);
         if guard != Guard::None {
             if run > 0 {
                 segments.push(run);
@@ -233,10 +340,42 @@ fn scan_segments(
             sixel = Some(SixelTracker::new());
         }
 
-        // OSC 1337; detection over payload bytes of an undecided OSC sequence.
+        // Guard detection is fed only codepoints Java actually collects into
+        // mTerminalControlArgs (mirroring processCodePoint's intercept order):
+        // intercepted controls/CAN/SUB/ESC/BEL, C1s, partial or interrupted
+        // UTF-8 bytes and ambiguous synced-prefix completions collect nothing
+        // and must never cancel detection (ignoring them can only over-guard,
+        // which delegates exactly). A collected mismatch cancels, as in Java.
         if let Some(matched) = osc_prefix {
-            if prev_state == parser::ESC_OSC || prev_state == parser::ESC_OSC__ESC {
-                if matched < OSC_FAST_PREFIX.len() && b == OSC_FAST_PREFIX[matched] {
+            // The collected char for this dispatch in an OSC sequence, if any.
+            // In ESC_OSC__ESC Java collects the pending ESC first, then the char;
+            // ESC matches no prefix byte, so any collected char there cancels.
+            let collected: Option<Dispatch> = match prev_state {
+                parser::ESC_OSC => match dispatched {
+                    Dispatch::Ascii(c) if !is_intercepted_cp(c) => Some(Dispatch::Ascii(c)),
+                    Dispatch::Generic => Some(Dispatch::Generic),
+                    _ => None,
+                },
+                parser::ESC_OSC__ESC => match dispatched {
+                    // '\\' terminates (not collected); intercepted codepoints
+                    // are not collected and retain the pending substate.
+                    Dispatch::Ascii(c) if c != b'\\' && !is_intercepted_cp(c) => {
+                        Some(Dispatch::Ascii(c))
+                    }
+                    Dispatch::Generic => Some(Dispatch::Generic),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(c) = collected {
+                let cancel = prev_state == parser::ESC_OSC__ESC
+                    || match c {
+                        Dispatch::Ascii(c) => c != OSC_FAST_PREFIX[matched],
+                        Dispatch::Generic | Dispatch::None => true,
+                    };
+                if cancel {
+                    osc_prefix = None;
+                } else {
                     let matched = matched + 1;
                     if matched == OSC_FAST_PREFIX.len() {
                         guard = Guard::Osc { esc_pending: false };
@@ -245,23 +384,32 @@ fn scan_segments(
                     } else {
                         osc_prefix = Some(matched);
                     }
-                } else {
-                    osc_prefix = None;
                 }
             }
         }
 
-        // Sixel detection over DCS payload bytes. The ESC that opens the pending
-        // substate is not payload; the byte after it is (unless it is ST).
         if let Some(tracker) = sixel.as_mut() {
-            let payload = if prev_state == parser::ESC_DCS {
-                (b != 0x1B).then_some(b)
-            } else if prev_state == parser::DCS_ESC_PENDING {
-                (b != b'\\').then_some(b)
-            } else {
-                None
-            };
-            if let Some(pb) = payload {
+            // Collected DCS chars, as tracker bytes: a generic character is any
+            // "other" char for Java's sixel check. In DCS-pending, a collected
+            // '\\' is ST (doDcs terminator branch), not payload; ESC and all
+            // intercepted codepoints collect nothing and retain the pending flag.
+            let collected: Option<u8> =
+                if prev_state != parser::ESC_DCS && prev_state != parser::DCS_ESC_PENDING {
+                    None
+                } else {
+                    match dispatched {
+                        Dispatch::Ascii(c) if !is_intercepted_cp(c) => {
+                            if prev_state == parser::DCS_ESC_PENDING && c == b'\\' {
+                                None
+                            } else {
+                                Some(c)
+                            }
+                        }
+                        Dispatch::Generic => Some(0x80),
+                        Dispatch::None | Dispatch::Ascii(_) => None,
+                    }
+                };
+            if let Some(pb) = collected {
                 if tracker.feed(pb) {
                     guard = Guard::Dcs { esc_pending: false };
                 }
@@ -1550,6 +1698,88 @@ mod tests {
     fn sixel_can_and_bel_are_payload_until_st() {
         // ESC P q is Java's sixel detection; CAN and BEL after it are payload.
         assert_eq!(scan_ground(b"\x1bPq\x18\x07~\x1b\\Z"), vec![-8, 1]);
+    }
+
+    #[test]
+    fn osc_prefix_survives_intercepted_lf_and_c1() {
+        // Regression: LF is intercepted by processCodePoint and never collected
+        // into mTerminalControlArgs, so the collected args are still "1337;:x":
+        // the colon activates Java's fast OSC and CAN/y are payload until BEL.
+        assert_eq!(
+            scan_ground(b"\x1b]1\n337;:x\x18y\x07Z"),
+            vec![-13, 1],
+            "LF must not cancel OSC 1337 detection"
+        );
+        // A decoded C1 (U+0080) is ignored in processByte and likewise not collected.
+        assert_eq!(
+            scan_ground(b"\x1b]1\xc2\x80337;:x\x18y\x07Z"),
+            vec![-14, 1],
+            "C1 must not cancel OSC 1337 detection"
+        );
+    }
+
+    #[test]
+    fn osc_collected_generic_char_cancels_prefix() {
+        // A completed non-C1 character IS collected by Java (args contain 'é'),
+        // so the initial-value parse can never yield 1337: CAN aborts ordinarily
+        // and the following bytes are ground again.
+        assert_eq!(
+            scan_ground(b"\x1b]1\xc3\xa9337;:x\x18y\x07Z"),
+            vec![-12, 1, -1, 1]
+        );
+    }
+
+    #[test]
+    fn sixel_detection_survives_intercepted_and_interrupted_bytes() {
+        // LF is intercepted in DCS (ignored, not collected, sixel check intact):
+        // `q` is still the collected deciding byte.
+        assert_eq!(
+            scan_ground(b"\x1bP\nq\x18~\x1b\\Z"),
+            vec![-8, 1],
+            "LF must not kill sixel detection"
+        );
+        // ESC ESC in DCS-pending: both ESCs only set/retain the pending flag and
+        // are never collected; `q` still decides sixel.
+        assert_eq!(
+            scan_ground(b"\x1bP\x1b\x1bq\x18~\x1b\\Z"),
+            vec![-9, 1],
+            "ESC in DCS-pending must not kill sixel detection"
+        );
+        // Interrupted UTF-8: C3 starts a character, `q` is not a continuation, so
+        // Java emits U+FFFD directly (not collected) and reprocesses `q` fresh.
+        assert_eq!(
+            scan_ground(b"\x1bP\xc3q\x18~\x1b\\Z"),
+            vec![-8, 1],
+            "interrupted UTF-8 must not kill sixel detection"
+        );
+    }
+
+    #[test]
+    fn sixel_collected_generic_char_cancels_detection() {
+        // 'é' is collected by doDcs, which clears ESC_DCS__CHECK_IF_SIXEL: the
+        // later `q` is ordinary payload and CAN aborts the DCS as usual.
+        assert_eq!(
+            scan_ground(b"\x1bP\xc3\xa9q\x18~\x1b\\Z"),
+            vec![-6, 1, -2, 1]
+        );
+    }
+
+    #[test]
+    fn sixel_bel_before_q_is_not_collected() {
+        // BEL in ordinary DCS rings and collects nothing; the sixel check stays
+        // intact and `q` still decides sixel.
+        assert_eq!(scan_ground(b"\x1bP\x07q\x18~\x1b\\Z"), vec![-8, 1]);
+    }
+
+    #[test]
+    fn osc_esc_pending_collected_char_cancels_prefix() {
+        // ESC then LF: LF is intercepted and retains ESC_OSC__ESC. The next
+        // collected char makes Java collect ESC+char, whose ESC breaks the
+        // initial-value parse — definitively not 1337, so CAN aborts ordinarily.
+        assert_eq!(
+            scan_ground(b"\x1b]1\x1b\n337;:x\x18y\x07Z"),
+            vec![-12, 1, -1, 1]
+        );
     }
 
     #[test]
