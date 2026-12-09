@@ -695,8 +695,9 @@ public final class TerminalEmulator {
     }
 
     /**
-     * Called from Rust with the whole chunk split into segments: a positive length is a run of
-     * printable ASCII to emit, a negative length is bytes for {@link #processByte}.
+     * Called from Rust with the whole chunk split into segments: a positive length is a fast run
+     * (printable ASCII plus CR/LF/VT/FF in the ground state, for nativeRunCells), a negative
+     * length is bytes for {@link #processByte}.
      */
     void applySegments(byte[] data, int[] segments) {
         mScreen.doTerminalBitmapsGC(300000);
@@ -704,12 +705,29 @@ public final class TerminalEmulator {
         for (int segment : segments) {
             if (segment > 0) {
                 int end = pos + segment;
-                long style = getStyle();
-                if (!TextStyle.isTerminalBitmap(style) && !mUseLineDrawingG0 && !mUseLineDrawingG1 && !mInsertMode) {
-                    pos += TerminalCore.nativeRunCells(this, data, pos, segment, style);
+                // Leading line breaks are cheaper here than a native call (a segment can be
+                // nothing but CRLF after an escape), and this loop breaks on the first
+                // printable byte of a text run.
+                while (pos < end) {
+                    int c = data[pos] & 0xff;
+                    if (c == '\r' || c == '\n' || c == 11 || c == 12) {
+                        processCodePoint(c);
+                        pos++;
+                    } else {
+                        break;
+                    }
                 }
+                if (pos < end) {
+                    long style = getStyle();
+                    if (!TextStyle.isTerminalBitmap(style) && !mUseLineDrawingG0 && !mUseLineDrawingG1 && !mInsertMode) {
+                        pos += TerminalCore.nativeRunCells(this, data, pos, end - pos, style);
+                    }
+                }
+                // Whatever nativeRunCells did not take (or the whole run when a mode above
+                // disables it) goes through processCodePoint: for printable bytes in the
+                // ground state that is emitCodePoint, and CR/LF keep their linefeed meaning.
                 for (; pos < end; pos++)
-                    emitCodePoint(data[pos] & 0xff);
+                    processCodePoint(data[pos] & 0xff);
             } else {
                 for (int end = pos - segment; pos < end; pos++)
                     processByte(data[pos]);

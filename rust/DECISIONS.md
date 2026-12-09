@@ -92,3 +92,23 @@ Consequences: Byte order and the original state machine are untouched; the kill 
 ~0.9x on plain text: the remaining hot spot is the cell write (`TerminalRow.setChar`), which is
 the next slice.
 
+## ADR-011: Fast runs carry line breaks; Rust does linefeed, wrap and full-screen scroll
+Status: accepted (2026-12-09), supersedes ADR-010
+Context: ADR-010 left CR/LF, pending wraps and scrolling in Java, at one JNI entry per text
+segment plus a Java `processCodePoint` per line break. Plain scrolling text measured 0.87-0.90x
+of Java on this device: every line paid a native entry, a Java linefeed/scroll, and the row
+clear. The buffer/row objects must stay Java (the JVM suite reads their fields), but nothing
+except the escape state machine needs to run in Java for ground-state bytes.
+Decision: Extend the fast run to CR/LF/VT/FF in the ground state. `nativeRunCells` reproduces
+`doLinefeed`, the `emitCodePoint` pending-wrap step and the whole-screen
+`TerminalBuffer.scrollDownOneLine` (ring bump, transcript growth, blanking via Java's own
+`TerminalRow.clear`), writing the same Java fields. Anything it cannot reproduce exactly -
+scroll regions, horizontal margins, terminal-bitmap rows, not-yet-allocated blank rows, wide
+rows - delegates that byte to Java and re-reads the mirrored state. `applySegments` consumes a
+segment's leading line breaks in Java, and its remainder loop uses `processCodePoint` so a
+partially processed run keeps CR/LF meaning. Margin/scroll fields are read lazily, only when a
+run actually scrolls or wraps.
+Consequences: Byte order and the escape state machine are untouched; the kill switch still
+restores the pure Java loop. EmuBench (release, interleaved medians): plain 0.90x -> 1.17x vs
+Java, escape-heavy mixed unchanged at ~1.0x vs Java. 146/146 JVM tests pass in both modes.
+

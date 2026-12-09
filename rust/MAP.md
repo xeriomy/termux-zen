@@ -8,13 +8,13 @@ Terms: [GLOSSARY.md](GLOSSARY.md).
 
 | Unit | State | Crate | Notes |
 |---|---|---|---|
-| `terminal-emulator/src/main/java/com/termux/terminal/` | claimed by this session (2026-12-07), in progress | `rust/terminal-core` | First slice done: per-chunk segment plan, 146/146 JVM tests green, 1.30x escape-heavy / ~0.9x plain text. Next: cell writes in Rust. See HANDOFF.md |
+| `terminal-emulator/src/main/java/com/termux/terminal/` | claimed by this session (2026-12-07), second slice done | `rust/terminal-core` | Segment plan + direct cell writes + inline CR/LF, pending wrap and full-screen scroll in Rust (ADR-011). 146/146 JVM tests green in both modes. EmuBench medians: plain 0.90x -> 1.17x vs Java, mixed ~1.0x vs Java. See HANDOFF.md |
 
 Session claims a unit in this table before starting; a claimed unit belongs to its session.
 
 ## Open questions
 
-- None. The grilling frontier is empty (ADR-001 to ADR-009).
+- None. The grilling frontier is empty (ADR-001 to ADR-011).
 
 ## Out of scope
 
