@@ -370,3 +370,68 @@ Consequences:
   Rust path is neither disabled nor reverted by this record; per ADR-008/ADR-009 its
   disposition remains the checkpoint decision. No Phase 2 work has started.
 
+## ADR-017: Grounded-trust bail on unverified resync verdicts (supersedes ADR-016's grounded-trust argument)
+Status: accepted (2026-12-10); supersedes the grounded-trust/overflow argument of ADR-016 only
+(ADR-016's mirror, sync-out, invalidation and gate records otherwise stand; gate numbers unchanged)
+Context: Review of the ADR-016 commit found a Critical hole in the grounded-trust argument.
+Intermediate resyncs (`direct_run_style`, `inline_breaks` entry, writer loop-top) checked only
+`resync_mirror(...).is_none()`, discarding its `Some(false)` verdict (Java in-sequence) and
+clearing `needs_resync`. The parser does not track Java's 16384-char control-args overflow
+(`collectTerminalControlArgs` finishSequences mid-string), so ADR-016's "overflow divergences
+are safe-direction: Java finishes earlier, then Java grounded too" was wrong: Java finishes
+earlier and then **re-enters** a sequence from payload bytes the walk still treats as string
+payload. Concrete reachable construction: a BEL-terminated OSC accumulated over 16384 chars
+across chunks (Java args persist), tail `ESC[31` immediately before the BEL, then ground
+text, then a CSI candidate. The walk completes the OSC at BEL and trusts the candidate;
+Java overflow-finished earlier, entered `ESC_CSI(31)` at the tail, and treats BEL as a mere
+bell. The intermediate text run's resync saw `Some(false)`, discarded it, the writer applied
+the text natively, and the candidate was trusted and applied while Java sat in the phantom
+CSI — later delegated bytes then landed as phantom-CSI continuation in Java. A second layer
+surfaced while fixing: delegating the bail remainder through the pending mechanism as
+positive segments still diverges, because Java's `applySegments` positive path hands runs to
+`nativeRunCells`, which prints them as ground text regardless of Java's escape state.
+Decision: Record the hole and the fix; gate verdict and numbers from ADR-016 are unchanged.
+Consequences:
+- Sticky bail: `resync_mirror` itself sets `RunState.bail_to_delegation` on any `Some(false)`
+  verdict before returning, so no call site can discard it silently. From that point in the
+  chunk, no candidate is applied natively, no direct run is taken, and no inline breaks are
+  handled; dispatch delegates everything remaining through the pending region exactly once
+  (started/failure semantics unchanged; the Rust-applied prefix stands). `flush_pending`
+  syncs out first (prefix reaches Java), then, when bail is set, flips positive pending
+  segments to negative so the bail flush runs entirely through Java's `processByte` loop —
+  the pure-Java outcome for the remaining bytes. The flag is per-chunk, survives
+  invalidation, and is checked at every mirror consumer (candidate evaluation, direct-run
+  guard, inline breaks, writer entry/loop-top, all appliers). The entry-lockstep fast path
+  (bulk load at chunk entry, only Rust-applied bytes since, no `Some(false)` verdict) stays
+  trusted exactly as ADR-016 described.
+- Overflow re-entry analysis (replacing ADR-016's safe-direction claim): the dangerous class
+  is any Java finishSequence that the walk does not mirror — principally the 16384-char
+  control-args overflow in OSC/DCS/APC collection, after which following payload bytes are
+  ground bytes in Java (printable text, or fresh escape sequences) while the walk still
+  collects them as string payload until the terminator. The same shape applies to any future
+  Java-side early finish the parser does not track. The bail makes the class safe without
+  enumerating it: the first resync after the flush that contained the divergence necessarily
+  observes Java's escape_state field directly, and a mismatch bans native application for
+  the rest of the chunk. Classes that keep per-candidate re-reads (walk-ungrounded
+  candidates) are unaffected in kind: their delegation is followed by a flush-triggered
+  resync before any later trust.
+- Correction to ADR-016's failure wording: ADR-016 said a pending exception makes `sync_out`
+  do nothing "matching the old exception exits". That overclaimed: on the exotic inline
+  scroll-clear failure path the pre-mirror writer still flushed cursor fields at run exit
+  under the pending exception, whereas the mirror (now and in ADR-016) discards the dirty
+  mirror there. The accurate statement is the one in the opt-3 report's Concerns; the
+  behaviour is unchanged by this ADR (the clear only fails on a row the precheck excludes).
+- Regression proof: `OperatingSystemControlTest.testOscControlArgsOverflowReentryBailsToDelegation`
+  constructs the reviewer's scenario end-to-end through `append()` in 8192-byte chunks
+  (17000-char OSC payload, `ESC[31` tail before BEL, digit text, SGR candidate) and asserts
+  the pure-Java screen/cursor. It fails on the pre-fix code (digits printed by the trusted
+  writer; line 1 was `aaaaaaaaaaaaaaaaa123`) and passes post-fix in both modes; expected
+  values were derived from a true kill-switch run (`--no-daemon`, since a long-lived Gradle
+  daemon does not inherit a later `JAVA_TOOL_OPTIONS`). Verified: cargo fmt/clippy clean,
+  cargo test 56 passed; JVM suite 158/158 in Rust mode and under the kill switch (JUnit XML
+  counts, cleanTest both modes). Bench at 3000 (7 interleaved runs): mixed Java 8.27 /
+  Rust 6.62 MB/s (0.80x, Java session median unusually high; Rust absolute above ADR-016's
+  6.06), plain Java 12.06 / Rust 13.37 (1.11x) — the bail never triggers on the EmuBench
+  workload (no >16384 strings), so ADR-016's gate verdict (FAILED, mixed@3000 0.97x in its
+  sessions) stands unchanged.
+

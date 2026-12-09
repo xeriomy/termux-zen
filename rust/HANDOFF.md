@@ -29,7 +29,7 @@ Where the port stands (2026-12-09, Phase 1 gate):
   and at chunk end), delegations invalidate + bulk-resync (re-fetching screen/lines, which
   catches alternate-buffer switches), and grounded candidates skip their re-reads under
   the lockstep conditions in ADR-016.
-- **Phase 1 gate: still FAILED (ADR-008, ADR-016)** - see Measured. The Phase 1 performance
+- **Phase 1 gate: still FAILED (ADR-008, ADR-016/017)** - see Measured. ADR-017 supersedes ADR-016's grounded-trust argument with the sticky-bail fix (gate numbers unchanged). The Phase 1 performance
   optimizations (ADR-013: one fused scan walk, batched zero-copy delegation, direct positive
   runs; ADR-014: parser ASCII fast path, inline breaks-only segments; ADR-016: chunk-scoped
   mirror, batched row sync-out, grounded trust) improved both workloads over ADR-012 and put
