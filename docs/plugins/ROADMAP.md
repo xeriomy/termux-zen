@@ -27,7 +27,7 @@ Compose hub). Audience: maintainers.
 - Kotlin 2.4.21 + Compose BOM 2025.10.00 chosen to keep **minSdk 21** (Android 5/6).
 - 104 pure-JVM core tests (parser, settings, archive, store, runtime, installer, migration,
   repository signatures, revocation/dual-key, bundled artifacts) via `:app:pluginCoreTest` + the existing
-  app/emulator suites via `verifyUnitTests`; x86_64 CI (`run_tests.yml` + `debug_build.yml`)
+  app/emulator suites via `verifyUnitTests`; x86_64 CI (`ci.yml`)
   with APK, lint and an emulator smoke job covering the new hub.
 
 ## 2. Deliberate limitations

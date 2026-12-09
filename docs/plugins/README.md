@@ -71,7 +71,7 @@ Bundled plugins are not installed automatically, so uninstall stays permanent.
   exclusive swaps and uninstall.
 - v1 → v2 migration at startup (best-effort, registry backup kept).
 - 104 pure-JVM core tests (`:app:pluginCoreTest`) + existing app/emulator suites
-  (`verifyUnitTests`); x86_64 CI (`run_tests.yml` + `debug_build.yml`) with APK, lint and an
+  (`verifyUnitTests`); x86_64 CI (`ci.yml`) with APK, lint and an
   emulator smoke job covering the new hub.
 
 ## What is not implemented

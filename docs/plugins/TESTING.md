@@ -370,12 +370,15 @@ safety, invalid-state recovery or accessibility.
 
 ## 6. x86_64 CI
 
-Two workflows, both on `ubuntu-24.04` with Temurin 17, SDK 36/build-tools 36/NDK r29 and
+One workflow on `ubuntu-24.04` with Temurin 17, SDK 36/build-tools 36/NDK r29 and
 Gradle build caching (`gradle/actions/setup-gradle`). No gate is defined twice.
 
-**`.github/workflows/run_tests.yml`** (`name: Unit tests`) — all JVM gates. Triggers:
-push to `master`/`android-10`/`plugins-system`, PRs to `master`/`android-10`, and
-`workflow_dispatch`.
+**`.github/workflows/ci.yml`** (`name: Build & Test`, modelled on xeriomy/mihon's
+`build.yml`) — all gates below as jobs in the single workflow. Triggers: push to every
+branch, PRs to `master`/`android-10`, and `workflow_dispatch`, except docs-only
+changes (`paths-ignore` for `**/*.md` and `docs/**` on push and PR). The two JVM-gate
+jobs keep their former push-branch restriction (`master`/`android-10`/`plugins-system`)
+via a job-level `if`; PRs and dispatch always run them:
 
 - `wrapper-validation`: `gradle/actions/wrapper-validation` checks the Gradle distribution
   checksum. It is a separate job so a wrapper problem is visible on its own.
@@ -395,8 +398,7 @@ push to `master`/`android-10`/`plugins-system`, PRs to `master`/`android-10`, an
   Gradle exited non-zero or if an expected test class did not run. Artifact:
   `unit-test-reports` (all four suites' XML and HTML reports).
 
-**`.github/workflows/debug_build.yml`** (`name: Build`) — application build gates. Triggers:
-every branch push, PRs to `master`/`android-10`, and `workflow_dispatch`.
+The same workflow's application-build jobs (the former `Build` workflow):
 
 - `apk`: both bootstrap variants are built by `scripts/build-apks.sh` (version-name and
   Semver 2.0.0 validation, `assembleDebug`, assertion of all five APK files, and a
@@ -415,7 +417,7 @@ every branch push, PRs to `master`/`android-10`, and `workflow_dispatch`.
   It downloads only the `zen-x86_64` artifact. Evidence artifact:
   `emulator-smoke-evidence` (screenshots, UI dumps, registry, logcat).
 
-Both workflows use `concurrency` with `cancel-in-progress`, so a superseded push stops its
+The workflow uses `concurrency` with `cancel-in-progress`, so a superseded push stops its
 earlier run. APK artifacts are retained for 1 day and reports for 3 days. See
 [`docs/CI_WORKFLOWS.md`](../CI_WORKFLOWS.md) for the full workflow/script map.
 
