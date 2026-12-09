@@ -8,13 +8,13 @@ Terms: [GLOSSARY.md](GLOSSARY.md).
 
 | Unit | State | Crate | Notes |
 |---|---|---|---|
-| `terminal-emulator/src/main/java/com/termux/terminal/` | claimed by this session (2026-12-07), second slice done | `rust/terminal-core` | Segment plan + direct cell writes + inline CR/LF, pending wrap and full-screen scroll in Rust (ADR-011). 146/146 JVM tests green in both modes. EmuBench medians: plain 0.90x -> 1.17x vs Java, mixed ~1.0x vs Java. See HANDOFF.md |
+| `terminal-emulator/src/main/java/com/termux/terminal/` | claimed by this session (2026-12-07), Phase 1 done, gate FAILED | `rust/terminal-core` | Segment plan + direct cell writes + inline CR/LF, pending wrap and full-screen scroll (ADR-011), plus the escape parser in Rust with native CSI cursor/erase/SGR and one-entry OSC/DCS/APC string batching (ADR-012). 157/157 JVM tests green in both modes. Phase 1 gate FAILED (ADR-008): EmuBench medians Rust vs Java plain 0.80-0.87x, mixed 0.47-0.67x (both scales, see HANDOFF.md); disposition is the ADR-009 checkpoint decision. See HANDOFF.md |
 
 Session claims a unit in this table before starting; a claimed unit belongs to its session.
 
 ## Open questions
 
-- None. The grilling frontier is empty (ADR-001 to ADR-011).
+- None. The grilling frontier is empty (ADR-001 to ADR-012). Open: the ADR-009 checkpoint decision on the failed Phase 1 gate (ADR-012).
 
 ## Out of scope
 

@@ -112,3 +112,43 @@ Consequences: Byte order and the escape state machine are untouched; the kill sw
 restores the pure Java loop. EmuBench (release, interleaved medians): plain 0.90x -> 1.17x vs
 Java, escape-heavy mixed unchanged at ~1.0x vs Java. 146/146 JVM tests pass in both modes.
 
+## ADR-012: The parser runs in Rust; Phase 1 gate FAILED (ADR-008)
+Status: accepted (2026-12-09); gate verdict FAILED, checkpoint per ADR-009 pending
+Context: ADR-011 left every escape sequence to Java's per-byte state machine. Phase 1 moves
+sequence parsing to Rust (`rust/terminal-core/src/parser.rs`): `EscapeParser` mirrors Java's
+escape states (synced per chunk from `mEscapeState`/`mUtf8ToFollow`/DCS pending-ESC, never
+persisted between chunks) and drives segmentation and candidate detection in `nativeAppend`.
+Completed in-chunk CSI sequences are applied natively when Java is grounded at their ESC:
+CUU/CUD/CUF/CUB (`A`/`B`/`C`/`D`), CUP/HVP (`H`/`f`), CHA (`G`), VPA (`d`), ED (`J`), EL (`K`)
+and semicolon-form SGR (`m`), writing the fields `doCsi` would. Completed in-chunk OSC/DCS/APC
+string sequences are applied through one Java payload entry per sequence (`applyOscPayload` /
+`applyDcsPayload` / `applyApcPayload`) when unguarded and Java is grounded at their ESC.
+Decision: Record the Phase 1 boundary and this gate's outcome; do not start Phase 2.
+Consequences:
+- Remaining delegations to Java, by class: any CSI with a private marker (`?`, `>`, `<`, `=`), a
+  final byte outside the applied set, intermediate or otherwise non-plain CSI bytes
+  (`parse_csi` returns `None`), and SGR with colon sub-parameters (delegated whole); guarded
+  string sequences whole - OSC `1337;` (to BEL/ST) and sixel-setup DCS (to ST), detected in
+  Rust from collected code points only; sequences started before the chunk or spanning a chunk
+  boundary (chunk rule: never candidates, OSC/DCS guarded to their true terminator);
+  everything the ADR-011 run writer already delegated (scroll regions, horizontal margins,
+  terminal-bitmap rows, unallocated blank rows, wide rows); and all other escape sequences.
+- String payload entries bulk-append only payloads Java's ordinary handlers would collect
+  verbatim within `TERMINAL_CONTROL_ARGS__DEFAULT_MAX_LENGTH` (16384 collected chars): OSC
+  additionally requires the collected initial value not be 52 or 1337 at the first `;`
+  (leading-zero spellings included - those classes' side effects depend on per-codepoint
+  timing); DCS additionally rejects a sixel-setup `q`; APC requires every payload byte
+  ASCII, including the byte after a stray ESC. Bulk-rejected payloads replay per-codepoint
+  through `processByte` inside the same single Java entry.
+- Byte order and delegated semantics are unchanged; the kill switch still restores the pure
+  Java loop. 157/157 JVM tests pass in both modes (146 baseline + 11 added Tasks 2-4);
+  `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (53),
+  `cargo build` and `cargo build --release` are all clean.
+- Gate (EmuBench, release `.so`, aarch64, interleaved medians over 7 runs; exact commands in
+  HANDOFF.md): **FAILED under ADR-008.** Plain: Java 8.88 MB/s, Rust 7.68 MB/s at the default
+  workload (0.87x), and Java 10.58, Rust 8.51 at 10x scale (0.80x). Mixed (escape-heavy):
+  Java 4.11, Rust 2.76 at the default workload (0.67x), and Java 6.62, Rust 3.09 at 10x scale
+  (0.47x). Rust engagement was verified (without `libterminal_core.so` on the library path the
+  "Rust" flag runs at Java speed). The Rust path is neither disabled nor reverted by this
+  record; per ADR-008/ADR-009 its disposition is the checkpoint decision.
+
