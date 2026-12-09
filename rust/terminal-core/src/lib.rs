@@ -7,8 +7,11 @@
 //! invalid UTF-8) goes through Java's existing `processByte`, so the original state machine stays
 //! the single source of truth and the byte order is exactly the original loop's.
 //!
-//! The escape tracker below only decides when it is safe to fast-path; it must never report
-//! "ground state" while Java's `mEscapeState` is not `ESC_NONE`. When in doubt it stays unsafe.
+//! The scanner (`scan_segments`) is driven by `parser::EscapeParser`, synced per chunk from
+//! Java's `mEscapeState`/`mUtf8ToFollow` (plus the DCS pending-ESC boolean): a chunk may start
+//! in any Java state. It only decides when it is safe to fast-path; it must never report
+//! "ground state" while Java could still be inside a sequence. When in doubt it delegates.
+//! No parser state is persisted between `nativeAppend` calls: every chunk re-syncs from Java.
 //!
 //! A fast run may also carry CR / LF / VT / FF: in the ground state those are cursor motion and
 //! scrolling only, which `nativeRunCells` reproduces inline (see ADR-011) and otherwise hands to
@@ -23,91 +26,269 @@ use jni::signature::{Primitive, ReturnType};
 use jni::sys::{jboolean, jchar, jint, jlong};
 use jni::JNIEnv;
 
-/// Java is in the ground state and no UTF-8 sequence is pending: the fast path may start.
-const GROUND: u8 = 0;
-/// An ESC (or an ESC with intermediate bytes) was just seen.
-const AFTER_ESC: u8 = 1;
-/// Inside a CSI sequence (`ESC [`), until a final byte 0x40..=0x7E.
-const CSI: u8 = 2;
-/// Inside an OSC string (`ESC ]`), terminated by BEL or ST.
-const OSC: u8 = 3;
-/// An ESC was seen inside an OSC string.
-const OSC_ESC: u8 = 4;
-/// Inside a DCS string (`ESC P`), terminated by ST.
-const DCS: u8 = 5;
-/// An ESC was seen inside a DCS string.
-const DCS_ESC: u8 = 6;
-/// Inside an APC/PM/SOS string (`ESC _ ^ X`), terminated by ST.
-const APC: u8 = 7;
-/// An ESC was seen inside an APC string.
-const APC_ESC: u8 = 8;
-
-/// One step of the conservative escape tracker. Returns the next state.
+/// A guarded string sequence whose bytes must all delegate to Java until its true
+/// terminator, whatever `EscapeParser` (the ordinary path) says.
 ///
-/// It mirrors Java's terminators (BEL for OSC, ST for strings, CAN/SUB abort, CSI final byte) and
-/// otherwise stays unsafe. A wrong guess here can only ever cost speed, never correctness: it
-/// never returns `GROUND` while Java could still be inside a sequence.
-#[inline]
-fn track(state: u8, b: u8) -> u8 {
-    match state {
-        GROUND => {
-            if b == 0x1B {
-                AFTER_ESC
-            } else {
-                GROUND
+/// Java fast paths collect bytes the ordinary path would abort on: OSC `1337;`
+/// (`mIsFastPathOsc`) collects CAN/SUB as payload, and sixel DCS (`mIsFastPathDcs`,
+/// entered at the `q` of `DCS q` / `DCS P1;P2;P3;q`) collects CAN/SUB, BEL and
+/// controls as payload. Resuming fast runs on the parser's completion/abort inside
+/// such a sequence would print payload bytes to the screen, so the scanner delegates
+/// to BEL or ST (OSC) / ST (DCS) instead. Delegating past a terminator Java actually
+/// read differently is always safe (the bytes still go through `processByte`); only
+/// ending delegation early is not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Guard {
+    None,
+    Osc { esc_pending: bool },
+    Dcs { esc_pending: bool },
+}
+
+/// Advances a guard by one delegated byte; `None` means delegation of this sequence
+/// ended at (and including) this byte, so parser-driven classification resumes.
+fn guard_after_byte(guard: Guard, b: u8) -> Guard {
+    match guard {
+        Guard::Osc { esc_pending: false } => match b {
+            0x07 => Guard::None, // BEL terminates OSC.
+            0x1B => Guard::Osc { esc_pending: true },
+            _ => Guard::Osc { esc_pending: false },
+        },
+        Guard::Osc { esc_pending: true } => match b {
+            b'\\' => Guard::None, // ST.
+            // A second ESC restarts the escape in Java (`startEscapeSequence` from
+            // ESC_OSC__ESC); the parser mirrors that, so parser classification resumes.
+            0x1B => Guard::None,
+            // CAN/SUB abort from ESC_OSC__ESC in Java (ordinary fallthrough).
+            0x18 | 0x1A => Guard::None,
+            // BEL and C0 controls execute but retain ESC_OSC__ESC in Java.
+            0x00 | 0x07 | 0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x0E | 0x0F => {
+                Guard::Osc { esc_pending: true }
+            }
+            _ => Guard::Osc { esc_pending: false },
+        },
+        Guard::Dcs { esc_pending: false } => match b {
+            0x1B => Guard::Dcs { esc_pending: true },
+            _ => Guard::Dcs { esc_pending: false },
+        },
+        Guard::Dcs { esc_pending: true } => match b {
+            b'\\' => Guard::None, // ST.
+            0x1B => Guard::Dcs { esc_pending: true },
+            _ => Guard::Dcs { esc_pending: false },
+        },
+        Guard::None => Guard::None,
+    }
+}
+
+/// Incremental mirror of Java's sixel detection (`doDcs` + `getSixelDcsSetupArgs`):
+/// fed DCS payload bytes, it decides whether the payload up to a `q` is a sixel
+/// setup (`q`, or digits/`;` ending in `q`, at most three parameters). Returns
+/// `true` exactly on the deciding `q`.
+struct SixelTracker {
+    possible: bool,
+    arg: usize,
+    inc_arg: bool,
+    args: [i32; 3],
+    arg2_semi: bool,
+}
+
+impl SixelTracker {
+    fn new() -> Self {
+        Self {
+            possible: true,
+            arg: 0,
+            inc_arg: false,
+            args: [0; 3],
+            arg2_semi: false,
+        }
+    }
+
+    fn feed(&mut self, b: u8) -> bool {
+        if !self.possible {
+            return false;
+        }
+        if self.arg2_semi {
+            // Java peeks the char after a `;` in the third parameter: only `q` is sixel.
+            self.arg2_semi = false;
+            self.possible = false;
+            return b == b'q';
+        }
+        match b {
+            b'0'..=b'9' => {
+                if self.inc_arg {
+                    self.arg += 1;
+                    self.inc_arg = false;
+                }
+                let v = self.args[self.arg]
+                    .wrapping_mul(10)
+                    .wrapping_add((b - b'0') as i32);
+                self.args[self.arg] = v;
+                if v < 0 {
+                    self.possible = false; // Java: parameter overflow abandons the check.
+                }
+                false
+            }
+            b';' => {
+                if self.arg == 2 {
+                    self.arg2_semi = true;
+                } else {
+                    self.inc_arg = true;
+                }
+                false
+            }
+            b'q' => {
+                self.possible = false;
+                true
+            }
+            _ => {
+                self.possible = false;
+                false
             }
         }
-        AFTER_ESC => match b {
-            0x20..=0x2F => AFTER_ESC, // Intermediate bytes: the sequence continues.
-            b'[' => CSI,
-            b']' => OSC,
-            b'P' => DCS,
-            b'_' | b'^' | b'X' => APC,
-            0x1B => AFTER_ESC,
-            _ => GROUND, // Final byte of a two-byte sequence.
-        },
-        CSI => match b {
-            0x1B => AFTER_ESC,
-            0x18 | 0x1A => GROUND, // CAN/SUB abort the sequence.
-            0x40..=0x7E => GROUND, // Final byte.
-            _ => CSI,
-        },
-        OSC => match b {
-            0x07 => GROUND, // BEL terminates OSC.
-            0x1B => OSC_ESC,
-            0x18 | 0x1A => GROUND,
-            _ => OSC,
-        },
-        OSC_ESC => match b {
-            b'\\' => GROUND,
-            0x1B => OSC_ESC,
-            0x18 | 0x1A => GROUND,
-            _ => OSC, // Not ST: the string continues.
-        },
-        DCS => match b {
-            0x1B => DCS_ESC,
-            0x18 | 0x1A => GROUND,
-            _ => DCS,
-        },
-        DCS_ESC => match b {
-            b'\\' => GROUND,
-            0x1B => DCS_ESC,
-            0x18 | 0x1A => GROUND,
-            _ => DCS,
-        },
-        APC => match b {
-            0x1B => APC_ESC,
-            0x18 | 0x1A => GROUND,
-            _ => APC,
-        },
-        APC_ESC => match b {
-            b'\\' => GROUND,
-            0x1B => APC_ESC,
-            0x18 | 0x1A => GROUND,
-            _ => APC,
-        },
-        _ => AFTER_ESC,
     }
+}
+
+/// The OSC payload prefix Java's fast path keys on (`OSC 1337;`, iTerm image).
+const OSC_FAST_PREFIX: &[u8] = b"1337;";
+
+/// Splits one chunk into `applySegments` segments (positive = fast run, negative =
+/// bytes for Java's `processByte`), driven by `EscapeParser` synced from the Java
+/// fields at chunk entry: `java_state` is `mEscapeState` as Java holds it, so a DCS
+/// with `dcs_esc_pending` set syncs the parser's internal pending substate, whose
+/// value 5 must never be written back to Java (nothing here writes `mEscapeState`).
+///
+/// A byte is a fast byte only when the parser is grounded before it (no escape
+/// state, no UTF-8 pending) and no guard is active. String sequences started
+/// before this chunk are guarded from the first byte (chunk rule: they are never
+/// eligible for native application, and their collected prefix — hence whether
+/// Java has taken or will take a fast path — is not visible from this chunk), as
+/// are OSC `1337;` and sixel DCS sequences detected at their start in this chunk.
+fn scan_segments(
+    data: &[u8],
+    java_state: u8,
+    utf8_to_follow: u8,
+    dcs_esc_pending: bool,
+) -> Vec<i32> {
+    let mut parser = parser::EscapeParser::new();
+    let synced = if java_state == parser::ESC_DCS && dcs_esc_pending {
+        parser::DCS_ESC_PENDING
+    } else {
+        java_state
+    };
+    parser.sync(synced, utf8_to_follow);
+
+    let mut guard = match synced {
+        parser::ESC_OSC => Guard::Osc { esc_pending: false },
+        parser::ESC_OSC__ESC => Guard::Osc { esc_pending: true },
+        parser::ESC_DCS => Guard::Dcs { esc_pending: false },
+        parser::DCS_ESC_PENDING => Guard::Dcs { esc_pending: true },
+        _ => Guard::None,
+    };
+    // Length of the OSC-fast-prefix matched so far in the current undecided OSC
+    // sequence started in this chunk; `None` when not tracking (decided either way).
+    let mut osc_prefix: Option<usize> = None;
+    let mut sixel: Option<SixelTracker> = None;
+
+    let mut segments: Vec<i32> = Vec::new();
+    let mut run: i32 = 0;
+    for &b in data {
+        if guard != Guard::None {
+            if run > 0 {
+                segments.push(run);
+                run = 0;
+            }
+            match segments.last_mut() {
+                Some(last) if *last < 0 => *last -= 1,
+                _ => segments.push(-1),
+            }
+            parser.feed(b);
+            guard = guard_after_byte(guard, b);
+            if guard == Guard::None {
+                osc_prefix = None;
+                sixel = None;
+            }
+            continue;
+        }
+
+        let prev_state = parser.state;
+        let grounded_before = prev_state == parser::ESC_NONE && parser.utf8_to_follow == 0;
+        let fast = grounded_before && is_fast_byte(b);
+        let feed = parser.feed(b);
+        if fast {
+            run += 1;
+            continue;
+        }
+        if run > 0 {
+            segments.push(run);
+            run = 0;
+        }
+        match segments.last_mut() {
+            Some(last) if *last < 0 => *last -= 1,
+            _ => segments.push(-1),
+        }
+
+        // Sequence-start transitions inside this chunk begin guard detection.
+        if prev_state == parser::ESC && parser.state == parser::ESC_OSC {
+            osc_prefix = Some(0);
+        } else if prev_state == parser::ESC && parser.state == parser::ESC_DCS {
+            sixel = Some(SixelTracker::new());
+        }
+
+        // OSC 1337; detection over payload bytes of an undecided OSC sequence.
+        if let Some(matched) = osc_prefix {
+            if prev_state == parser::ESC_OSC || prev_state == parser::ESC_OSC__ESC {
+                if matched < OSC_FAST_PREFIX.len() && b == OSC_FAST_PREFIX[matched] {
+                    let matched = matched + 1;
+                    if matched == OSC_FAST_PREFIX.len() {
+                        guard = Guard::Osc { esc_pending: false };
+                        osc_prefix = None;
+                        sixel = None;
+                    } else {
+                        osc_prefix = Some(matched);
+                    }
+                } else {
+                    osc_prefix = None;
+                }
+            }
+        }
+
+        // Sixel detection over DCS payload bytes. The ESC that opens the pending
+        // substate is not payload; the byte after it is (unless it is ST).
+        if let Some(tracker) = sixel.as_mut() {
+            let payload = if prev_state == parser::ESC_DCS {
+                (b != 0x1B).then_some(b)
+            } else if prev_state == parser::DCS_ESC_PENDING {
+                (b != b'\\').then_some(b)
+            } else {
+                None
+            };
+            if let Some(pb) = payload {
+                if tracker.feed(pb) {
+                    guard = Guard::Dcs { esc_pending: false };
+                }
+            }
+            if guard != Guard::None {
+                osc_prefix = None;
+                sixel = None;
+            }
+        }
+
+        if matches!(
+            feed,
+            parser::Feed::SequenceComplete | parser::Feed::SequenceAborted
+        ) {
+            osc_prefix = None;
+            sixel = None;
+        }
+        // ESC from ESC_OSC__ESC restarts the escape in Java: the OSC sequence ended
+        // without a completion feed, so any OSC prefix tracking ends with it.
+        if prev_state == parser::ESC_OSC__ESC && b == 0x1B {
+            osc_prefix = None;
+        }
+    }
+    if run > 0 {
+        segments.push(run);
+    }
+    segments
 }
 
 /// Whether `b` is a printable byte in the ground state: Java's `processCodePoint` sends every
@@ -126,23 +307,14 @@ fn is_fast_byte(b: u8) -> bool {
     is_printable(b) || b == b'\r' || (0x0A..=0x0C).contains(&b)
 }
 
-/// UTF-8 continuation bytes still expected after `b` is processed as a fresh byte, exactly as
-/// Java's `processByte` would set `mUtf8ToFollow`.
-#[inline]
-fn utf8_follow(b: u8) -> u8 {
-    match b {
-        0xC0..=0xDF => 1,
-        0xE0..=0xEF => 2,
-        0xF0..=0xF7 => 3,
-        _ => 0,
-    }
-}
-
 /// Appends `buffer[0..length]` to the emulator.
 ///
-/// `clean` is true when Java is in `ESC_NONE` with no pending UTF-8 sequence; otherwise this
-/// returns `false` and Java runs its own byte loop. Returns `true` when the whole chunk was
-/// processed here.
+/// The chunk may start in any Java escape state: the parser is synced from Java's
+/// `mEscapeState`/`mUtf8ToFollow`/DCS-pending fields on entry, so the `clean`
+/// argument (kept for signature compatibility) no longer gates anything. Returns
+/// `false` only when the chunk cannot be taken at all (field/method lookup
+/// failure before anything was applied), in which case Java runs its byte loop.
+/// Returns `true` when the whole chunk was processed here.
 #[no_mangle]
 pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local>(
     mut env: JNIEnv<'local>,
@@ -150,15 +322,30 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
     emulator: JObject<'local>,
     buffer: JByteArray<'local>,
     length: jint,
-    clean: jboolean,
+    _clean: jboolean,
 ) -> jboolean {
     let len = length.max(0) as usize;
     if len == 0 {
         return 1;
     }
-    if clean != 1 {
-        return 0;
-    }
+    let ids = match init_ids(&mut env) {
+        Some(i) => i,
+        None => return 0,
+    };
+    // Sync inputs, read before anything is applied: on failure Java's byte loop
+    // still owns the whole chunk, exactly once.
+    let java_state = match get_i(&mut env, &emulator, ids.escape_state) {
+        Some(s) => s as u8,
+        None => return 0,
+    };
+    let utf8_to_follow = match get_b(&mut env, &emulator, ids.utf8_to_follow) {
+        Some(u) => u as u8,
+        None => return 0,
+    };
+    let dcs_esc_pending = match get_z(&mut env, &emulator, ids.dcs_esc) {
+        Some(p) => p,
+        None => return 0,
+    };
 
     let class = match env.get_object_class(&emulator) {
         Ok(c) => c,
@@ -180,49 +367,20 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeAppend<'local
     // least `len` bytes (Java passes the array's length), and the slice is only read.
     let data: &[u8] = unsafe { std::slice::from_raw_parts(elements.as_ptr() as *const u8, len) };
 
-    // Split the chunk: positive segment = fast run (printable ASCII + CR/LF/VT/FF), negative =
-    // bytes for processByte.
-    let mut segments: Vec<i32> = Vec::new();
-    let mut run: i32 = 0;
-    let mut state = GROUND;
-    let mut pending: u8 = 0;
-    for &b in data {
-        let fast = state == GROUND && pending == 0 && is_fast_byte(b);
-        if fast {
-            run += 1;
-            continue;
-        }
-        if run > 0 {
-            segments.push(run);
-            run = 0;
-        }
-        match segments.last_mut() {
-            Some(last) if *last < 0 => *last -= 1,
-            _ => segments.push(-1),
-        }
-        state = track(state, b);
-        if pending > 0 {
-            if b & 0xC0 == 0x80 {
-                pending -= 1;
-            } else {
-                // Java resets the sequence and reprocesses this byte from scratch.
-                pending = utf8_follow(b);
-            }
-        } else if b >= 0x80 {
-            pending = utf8_follow(b);
-        }
-    }
-    if run > 0 {
-        segments.push(run);
-    }
+    // Split the chunk by parser classification: positive segment = fast run
+    // (printable ASCII + CR/LF/VT/FF in the ground state), negative = bytes for
+    // processByte. Ground runs thus go through the existing nativeRunCells path
+    // inside applySegments; every sequence byte range delegates to Java.
+    let segments = scan_segments(data, java_state, utf8_to_follow, dcs_esc_pending);
 
+    // Nothing has been applied yet, so array failures fall back to Java's loop.
     let seg_array = match env.new_int_array(segments.len() as i32) {
         Ok(a) => a,
-        Err(_) => return 1,
+        Err(_) => return 0,
     };
     if env.set_int_array_region(&seg_array, 0, &segments).is_err() {
         let _ = env.delete_local_ref(seg_array);
-        return 1;
+        return 0;
     }
     // SAFETY: `apply_id` is applySegments(byte[], int[]) of this class, and the arguments match
     // its signature.
@@ -250,6 +408,15 @@ fn get_i(env: &mut JNIEnv, obj: &JObject, id: JFieldID) -> Option<i32> {
     env.get_field_unchecked(obj, id, ReturnType::Primitive(Primitive::Int))
         .ok()
         .and_then(|v| v.i().ok())
+}
+
+/// Reads a byte field through a cached field id (`mUtf8ToFollow` is a Java `byte`).
+fn get_b(env: &mut JNIEnv, obj: &JObject, id: JFieldID) -> Option<i32> {
+    // `id` belongs to obj's class and is a byte field.
+    env.get_field_unchecked(obj, id, ReturnType::Primitive(Primitive::Byte))
+        .ok()
+        .and_then(|v| v.b().ok())
+        .map(|b| b as i32)
 }
 
 /// Reads a boolean field through a cached field id.
@@ -305,6 +472,9 @@ struct Ids {
     wide: JFieldID,
     line_wrap: JFieldID,
     has_bitmap: JFieldID,
+    escape_state: JFieldID,
+    utf8_to_follow: JFieldID,
+    dcs_esc: JFieldID,
     row_clear: JMethodID,
     emit: JMethodID,
     process_cp: JMethodID,
@@ -375,6 +545,9 @@ fn init_ids(env: &mut JNIEnv) -> Option<Ids> {
         has_bitmap: env
             .get_field_id(&row_class, "mHasTerminalBitmap", "Z")
             .ok()?,
+        escape_state: env.get_field_id(&emu_class, "mEscapeState", "I").ok()?,
+        utf8_to_follow: env.get_field_id(&emu_class, "mUtf8ToFollow", "B").ok()?,
+        dcs_esc: env.get_field_id(&emu_class, "ESC_DCS__ESC", "Z").ok()?,
         row_clear: env.get_method_id(&row_class, "clear", "(J)V").ok()?,
         emit: env
             .get_method_id(&emu_class, "emitCodePoint", "(I)V")
@@ -1201,153 +1374,74 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeRunCells<'loc
 mod tests {
     use super::*;
 
-    fn scan(data: &[u8]) -> (Vec<u8>, Vec<i32>) {
-        let mut out = Vec::new();
-        let mut segments = Vec::new();
-        let mut run = 0i32;
-        let mut state = GROUND;
-        let mut pending = 0u8;
-        for &b in data {
-            let fast = state == GROUND && pending == 0 && is_fast_byte(b);
-            if fast {
-                out.push(b);
-                run += 1;
-                continue;
-            }
-            if run > 0 {
-                segments.push(run);
-                run = 0;
-            }
-            match segments.last_mut() {
-                Some(last) if *last < 0 => *last -= 1,
-                _ => segments.push(-1),
-            }
-            out.push(b);
-            state = track(state, b);
-            if pending > 0 {
-                if b & 0xC0 == 0x80 {
-                    pending -= 1;
-                } else {
-                    pending = utf8_follow(b);
-                }
-            } else if b >= 0x80 {
-                pending = utf8_follow(b);
-            }
-        }
-        if run > 0 {
-            segments.push(run);
-        }
-        (out, segments)
+    fn scan(data: &[u8]) -> Vec<i32> {
+        scan_from(data, parser::ESC_NONE, 0, false)
     }
 
     #[test]
     fn plain_text_is_one_run() {
-        let (out, segs) = scan(b"hello");
-        assert_eq!(out, b"hello");
-        assert_eq!(segs, vec![5]);
+        assert_eq!(scan(b"hello"), vec![5]);
     }
 
     #[test]
     fn csi_is_slow_between_runs() {
-        let (out, segs) = scan(b"a\x1b[31mb");
-        assert_eq!(out, b"a\x1b[31mb");
-        assert_eq!(segs, vec![1, -5, 1]);
-    }
-
-    #[test]
-    fn plain_text_is_ground() {
-        assert_eq!(track(GROUND, b'a'), GROUND);
-        assert_eq!(track(GROUND, b'\n'), GROUND);
+        assert_eq!(scan(b"a\x1b[31mb"), vec![1, -5, 1]);
     }
 
     #[test]
     fn csi_ends_at_final_byte() {
-        let mut s = GROUND;
-        for &b in b"\x1b[31m" {
-            s = track(s, b);
-        }
-        assert_eq!(s, GROUND);
-        s = track(GROUND, 0x1B);
-        s = track(s, b'[');
-        s = track(s, b'3');
-        assert_eq!(s, CSI);
+        // The final byte completes the sequence; the following byte is fast text.
+        assert_eq!(scan(b"\x1b[31mX"), vec![-5, 1]);
     }
 
     #[test]
     fn charset_designator_keeps_sequence_open() {
         // ESC ) 0 is a three-byte sequence: the '0' is not text.
-        let mut s = GROUND;
-        for &b in b"\x1b)0" {
-            s = track(s, b);
-        }
-        assert_eq!(s, GROUND);
-        assert_eq!(track(track(GROUND, 0x1B), b')'), AFTER_ESC);
+        assert_eq!(scan(b"\x1b)0X"), vec![-3, 1]);
     }
 
     #[test]
     fn osc_bel_and_st() {
-        let mut s = GROUND;
-        for &b in b"\x1b]0;title\x07" {
-            s = track(s, b);
-        }
-        assert_eq!(s, GROUND);
-        let mut s = GROUND;
-        for &b in b"\x1b]0;title\x1b\\" {
-            s = track(s, b);
-        }
-        assert_eq!(s, GROUND);
+        assert_eq!(scan(b"\x1b]0;title\x07X"), vec![-10, 1]);
+        assert_eq!(scan(b"\x1b]0;title\x1b\\X"), vec![-11, 1]);
     }
 
     #[test]
     fn dcs_bel_is_not_a_terminator() {
-        // BEL inside DCS is payload, not a terminator.
-        let mut s = GROUND;
-        for &b in b"\x1bPq\x07" {
-            s = track(s, b);
-        }
-        assert_ne!(s, GROUND);
+        // BEL inside (non-sixel) DCS is payload, not a terminator: `X` stays in-string.
+        assert_eq!(scan(b"\x1bP$q\x07X"), vec![-6]);
     }
 
     #[test]
     fn stray_backslash_inside_string_is_payload() {
         // ESC _ some ESC _ \ apc ESC \ : only the last ESC \ terminates.
-        let mut s = GROUND;
-        for &b in b"\x1b_some\x13\x1b_\\apc#end\x1b\\" {
-            s = track(s, b);
-        }
-        assert_eq!(s, GROUND);
-        let mut s = GROUND;
-        for &b in b"\x1b_some\x1b_\\apc" {
-            s = track(s, b);
-        }
-        assert_eq!(s, APC);
+        assert_eq!(scan(b"\x1b_some\x13\x1b_\\apc#end\x1b\\X"), vec![-19, 1]);
+        assert_eq!(scan(b"\x1b_some\x1b_\\apc"), vec![-12]);
+    }
+
+    #[test]
+    fn apc_can_is_payload_not_an_abort() {
+        // Java handles APC before the CAN/SUB switch: CAN is payload there.
+        assert_eq!(scan(b"\x1b_a\x18b\x1b\\Z"), vec![-7, 1]);
     }
 
     #[test]
     fn two_byte_escape() {
-        let mut s = GROUND;
-        s = track(s, 0x1B);
-        s = track(s, b'c');
-        assert_eq!(s, GROUND);
+        assert_eq!(scan(b"a\x1bcb"), vec![1, -2, 1]);
     }
 
     #[test]
     fn utf8_bytes_stay_slow_until_complete() {
         // "é" is C3 A9, then "a" is fast again.
-        let (out, segs) = scan(b"\xc3\xa9a");
-        assert_eq!(out, b"\xc3\xa9a");
-        assert_eq!(segs, vec![-2, 1]);
+        assert_eq!(scan(b"\xc3\xa9a"), vec![-2, 1]);
     }
 
     #[test]
     fn crlf_is_fast_and_keeps_the_run() {
         // Plain scrolling text is one fast run, line breaks included.
-        let (out, segs) = scan(b"ab\r\ncd\nef");
-        assert_eq!(out, b"ab\r\ncd\nef");
-        assert_eq!(segs, vec![9]);
+        assert_eq!(scan(b"ab\r\ncd\nef"), vec![9]);
         // ...but only in the ground state: inside CSI the LF is sequence bytes.
-        let (_, segs) = scan(b"a\x1b[31mb\r\n");
-        assert_eq!(segs, vec![1, -5, 3]);
+        assert_eq!(scan(b"a\x1b[31mb\r\n"), vec![1, -5, 3]);
         assert!(is_fast_byte(b'\r'));
         assert!(is_fast_byte(0x0B));
         assert!(!is_fast_byte(0x1B));
@@ -1375,6 +1469,109 @@ mod tests {
         assert_eq!(internal_row(1999, 1, 2000), 0);
         assert_eq!(internal_row(5, 3, 2000), 8);
         assert_eq!(internal_row(0, 23, 24), 23);
+    }
+
+    // --- Parser-driven scanner tests (Task 2) ---
+
+    fn scan_from(data: &[u8], state: u8, utf8: u8, dcs_pending: bool) -> Vec<i32> {
+        scan_segments(data, state, utf8, dcs_pending)
+    }
+
+    fn scan_ground(data: &[u8]) -> Vec<i32> {
+        scan_from(data, parser::ESC_NONE, 0, false)
+    }
+
+    /// Normalises a segment list by merging adjacent same-sign segments (a split delivery
+    /// legitimately splits one negative segment at the chunk boundary).
+    fn merged(segs: &[i32]) -> Vec<i32> {
+        let mut out: Vec<i32> = Vec::new();
+        for &s in segs {
+            match out.last_mut() {
+                Some(last) if (*last > 0) == (s > 0) => *last += s,
+                _ => out.push(s),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn chunk_entered_mid_csi_marks_leading_bytes_as_sequence() {
+        use parser::ESC_CSI;
+        // Oracle: the same stream delivered whole from the ground state.
+        assert_eq!(scan_ground(b"\x1b[31mX"), vec![-5, 1]);
+        // A chunk entered mid-CSI (parser synced to ESC_CSI, first bytes are params)
+        // must not treat the leading params/final byte as ground text.
+        assert_eq!(scan_from(b"31mX", ESC_CSI, 0, false), vec![-3, 1]);
+    }
+
+    #[test]
+    fn csi_split_at_every_point_matches_unsplit_segments() {
+        for stream in [&b"a\x1b[32mb"[..], &b"\x1b[?25hZ"[..]] {
+            let whole = scan_ground(stream);
+            for split in 0..=stream.len() {
+                let mut p = parser::EscapeParser::new();
+                for &b in &stream[..split] {
+                    p.feed(b);
+                }
+                // Map the parser state back to the Java fields a resync would read:
+                // the internal DCS-pending value 5 is Java ESC_DCS plus its boolean.
+                let (state, pending) = if p.state == parser::DCS_ESC_PENDING {
+                    (parser::ESC_DCS, true)
+                } else {
+                    (p.state, false)
+                };
+                let mut combined = scan_ground(&stream[..split]);
+                combined.extend(scan_from(
+                    &stream[split..],
+                    state,
+                    p.utf8_to_follow,
+                    pending,
+                ));
+                assert_eq!(
+                    merged(&combined),
+                    whole,
+                    "stream {stream:?} split at {split}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_osc_1337_can_is_payload_until_bel() {
+        let seq = b"\x1b]1337;ci\x18x\x07";
+        let mut data = seq.to_vec();
+        data.push(b'Z');
+        // CAN inside an OSC 1337 sequence is payload (Java fast path), not an abort:
+        // delegation extends to the BEL terminator, then `Z` is a fast run.
+        assert_eq!(scan_ground(&data), vec![-(seq.len() as i32), 1]);
+    }
+
+    #[test]
+    fn sixel_can_and_bel_are_payload_until_st() {
+        // ESC P q is Java's sixel detection; CAN and BEL after it are payload.
+        assert_eq!(scan_ground(b"\x1bPq\x18\x07~\x1b\\Z"), vec![-8, 1]);
+    }
+
+    #[test]
+    fn started_before_osc_delegates_to_true_terminator() {
+        use parser::ESC_OSC;
+        // A chunk starting inside an OSC (started before this chunk) delegates the
+        // remaining string bytes to the terminator; only `Z` is a fast run.
+        assert_eq!(scan_from(b"0;t\x07Z", ESC_OSC, 0, false), vec![-4, 1]);
+    }
+
+    #[test]
+    fn dcs_pending_sync_terminates_on_backslash() {
+        use parser::ESC_DCS;
+        // Java ESC_DCS with ESC_DCS__ESC set: a leading backslash is ST.
+        assert_eq!(scan_from(b"\\Z", ESC_DCS, 0, true), vec![-1, 1]);
+        // Without the pending ESC, the backslash is DCS payload and `Z` is still in-string.
+        assert_eq!(scan_from(b"\\Z", ESC_DCS, 0, false), vec![-2]);
+    }
+
+    #[test]
+    fn mid_utf8_continuation_is_not_ground() {
+        assert_eq!(scan_from(b"\xa9Z", parser::ESC_NONE, 1, false), vec![-1, 1]);
     }
 
     #[test]

@@ -232,6 +232,25 @@ public class CursorAndScreenTest extends TerminalTestCase {
 		withTerminalSized(4, 2).enterString("t\033[?1049h\033[Hest\r\nme").assertLinesAre("est ", "me  ").enterString("\033[?1049lry").assertLinesAre("try ", "    ");
 	}
 
+	/**
+	 * A CSI sequence split across two append() calls (at every byte position) must
+	 * land exactly like rebooting the same bytes unsplit: second chunks start
+	 * mid-sequence and must never be treated as ground text.
+	 */
+	public void testCsiSplitAcrossAppendsMatchesUnsplit() {
+		String stream = "AB\033[2;3HXY";
+		withTerminalSized(10, 3).enterString(stream);
+		assertLinesAre("AB        ", "  XY      ", "          ");
+		assertCursorAt(1, 4);
+		for (int split = 0; split <= stream.length(); split++) {
+			withTerminalSized(10, 3);
+			enterString(stream.substring(0, split));
+			enterString(stream.substring(split));
+			assertLinesAre("AB        ", "  XY      ", "          ");
+			assertCursorAt(1, 4);
+		}
+	}
+
 	public void testCursorSaveRestoreTextStyle() {
 		long s;
 

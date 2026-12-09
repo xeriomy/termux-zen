@@ -687,7 +687,7 @@ public final class TerminalEmulator {
      */
     public void append(byte[] buffer, int length) {
         if (TerminalCore.enabled() &&
-            TerminalCore.nativeAppend(this, buffer, length, mEscapeState == ESC_NONE && mUtf8ToFollow == 0)) {
+            TerminalCore.nativeAppend(this, buffer, length, true)) {
             return;
         }
         for (int i = 0; i < length; i++)

@@ -29,10 +29,6 @@
 //! character whose prefix arrived via `sync` mid-character: the decode prefix is then unknown,
 //! so its completion is never dispatched — the parser conservatively stays in-sequence.
 
-// Nothing consumes this module until the JNI dispatch task wires `EscapeParser` into
-// `nativeAppend`; until then every item is used only by the tests below.
-#![allow(dead_code)]
-
 /// Escape processing: not currently in an escape sequence.
 pub const ESC_NONE: u8 = 0;
 /// Escape processing: have seen an ESC character - proceed to `doEsc`.
@@ -82,10 +78,10 @@ pub const ESC_CSI_UNSUPPORTED_INTERMEDIATE_BYTE: u8 = 23;
 
 /// DCS with an ESC pending (Java's separate `ESC_DCS__ESC` boolean flag). Java leaves the
 /// value 5 unused between `ESC_SELECT_RIGHT_PAREN` and `ESC_CSI`, so the pending-ESC DCS
-/// substate is tracked there; it is private because it is not a Java `mEscapeState` value.
+/// substate is tracked there; it is crate-private because it is not a Java `mEscapeState` value.
 /// `sync` with `ESC_DCS` therefore means "no ESC pending", matching a resync at a delegation
 /// boundary, while a `sync` carrying this value (only produced by this parser) preserves it.
-const DCS_ESC_PENDING: u8 = 5;
+pub(crate) const DCS_ESC_PENDING: u8 = 5;
 
 /// Sentinel code point for a completed (or invalid) UTF-8 character: any value Java would
 /// dispatch as `>= 0x80` (a decoded character, or U+FFFD for invalid bytes).
