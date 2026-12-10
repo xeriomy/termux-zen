@@ -560,3 +560,19 @@ Consequences:
   Task 10 and report Phase 2 to the user; no Phase 3 work has started. Disposition (merge,
   further optimization, or revert) is the checkpoint decision.
 
+## ADR-021: Controller final verification of Phase 2 (gate still FAILED)
+Status: accepted (2026-12-11); supersedes nothing (ADR-020 numbers stand)
+Context: Independent controller rerun at the Phase 2 gate tip (4ca5b050), heavy-claimed:
+cargo fmt/clippy clean, cargo test 59 passed; JVM 162/162 in Rust mode and 162/162 under the
+kill switch (JUnit XML counts, `--no-daemon` both modes). EmuBench interleaved medians over
+7 runs (HANDOFF invocation): mixed@300 Java 5.83 / Rust 3.92 MB/s (0.67x), plain@300 Java
+10.24 / Rust 9.08 (0.89x), mixed@3000 Java 7.23 / Rust 5.29 (0.73x), plain@3000 Java 10.89 /
+Rust 11.99 (1.10x).
+Decision: verdict unchanged — **still FAILED under ADR-008**: mixed@3000 is below Java in
+every recorded session (0.69x pre-redesign, 0.96-0.97x post-redesign, 0.932x at the Phase 2
+gate session, 0.73x here; Java-side session variance is large while Rust absolutes are
+comparatively stable ~5.3-6.1 MB/s). Plain passes at 3000 in every session and at 300 in
+most. Phase 2 does not switch on by this gate; disposition is the ADR-009 checkpoint
+decision (ADR-019's exception was Phase-1-only and is not extended). No Phase 3 work has
+started.
+

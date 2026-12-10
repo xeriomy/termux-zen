@@ -19,7 +19,7 @@ Where the port stands (2026-12-11, Phase 2 gate):
   only to verbatim-collected payloads within the 16384-char default args bound (OSC also
   rejects initial values 52/1337, DCS also rejects a sixel-setup `q`, APC also rejects any
   non-ASCII byte including after a stray ESC); bulk-rejected payloads replay per-codepoint
-  through `processByte` in the same single entry. 158/158 JVM tests pass in both modes
+  through `processByte` in the same single entry. At Phase 1, 158/158 JVM tests passed in both modes
   (146 baseline + 12 added in Tasks 2-4 and the grounded-trust fix). Round 2 (ADR-014) added a ground-state ASCII fast
   path in `EscapeParser::feed` and inline handling of breaks-only segments with nothing
   pending (`inline_breaks`: CR/LF/VT/FF in Rust, writer scroll machinery, remainder
@@ -78,7 +78,10 @@ Where the port stands (2026-12-11, Phase 2 gate):
   measured Phase 1 case and is not carried over) — plain passes at both scales and
   mixed@300 passes (1.027x), but mixed@3000 is 0.932x, so the both-workloads-at-both-scales
   requirement is not met. Absolute medians vary by session; no claim is made that Phase 2
-  caused the mixed@3000 difference from ADR-018's 0.96x in either direction. Rust engagement
+  caused the mixed@3000 difference from ADR-018's 0.96x in either direction. Controller
+  verification rerun (ADR-021, separate session): mixed@300 Java 5.83 / Rust 3.92 (0.67x;
+  300-scale runs are high-variance), plain@300 10.24 / 9.08 (0.89x), mixed@3000 6.32 / 5.29
+  (0.73x), plain@3000 10.89 / 11.99 (1.10x) — verdict unchanged, FAILED. Rust engagement
   was verified: single sanity runs with no `.so` on the library path were Java-like
   (mixed@300 3.52, plain@300 7.83, mixed@3000 5.62, plain@3000 9.72 MB/s — at 3000
   essentially the Java medians above, and well below the Rust plain@3000 median of
