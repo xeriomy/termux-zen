@@ -576,3 +576,26 @@ most. Phase 2 does not switch on by this gate; disposition is the ADR-009 checkp
 decision (ADR-019's exception was Phase-1-only and is not extended). No Phase 3 work has
 started.
 
+## ADR-022: User accepts the Phase 2 gate exception (ADR-008 superseded for this measured case only)
+Status: accepted (2026-12-11); supersedes ADR-008 for this measured Phase 2 case only
+(ADR-020/021 numbers and the ADR-018 revert recommendation superseded by explicit user
+decision; ADR-019 remains Phase-1-only)
+Context: The user was presented the ADR-020/021 Phase 2 checkpoint result and explicitly
+picked: accept the exception and merge Phase 2 as executed, same pattern as ADR-019.
+Measured case, judged fresh under ADR-008: gate session (ADR-020) mixed@3000 0.932x
+(Java 5.72 / Rust 5.33 MB/s), plain@3000 1.251x (9.67 / 12.10), mixed@300 1.027x,
+plain@300 1.171x; controller rerun (ADR-021) mixed@3000 0.732x
+(Java 7.23 / Rust 5.29 MB/s, a fast-Java session), plain@3000 1.101x (10.89 / 11.99).
+Correctness in both measurements: cargo 59/59, JVM 162/162 in both modes.
+Decision: ADR-008's "ship only if not slower" is superseded **only** for this measured
+Phase 2 case with these numbers. Rationale: coverage completeness — wide-row `setChar`
+batching, inline scroll-region rotation, and `nativePrepareRows` render preparation now
+run in Rust with Java fields authoritative and byte-for-byte state (162/162 both modes) —
+plus plain-text speed (1.17x-1.28x across sessions). This exception does not loosen
+ADR-008 for later phases: Phase 3 is again judged not-slower on its own measurements,
+and neither ADR-019 nor this ADR-022 may be cited as a general precedent that a slower
+gate passes.
+Consequences: Phase 2 merges to master as-is at this tip. ADR-012..021 records stand
+unedited. No Phase 3 work has started.
+
+

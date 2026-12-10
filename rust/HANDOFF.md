@@ -51,10 +51,11 @@ Where the port stands (2026-12-11, Phase 2 gate):
   plain above Java at both scales, but mixed@3000 still trails Java (0.960x controller-final),
   so the gate fails under ADR-008. The user accepted this measured exception (ADR-019:
   ADR-008 superseded only for this case; rationale plain-text speed + full escape coverage)
-  and Phase 1 merges as-is. Phase 2 (Tasks 6-8) has since been implemented on
+  and Phase 1 merges as-is. Phase 2 (Tasks 6-8) was implemented on
   `phase2-buffer`; its fresh ADR-008 gate FAILED (ADR-020, see Measured — the ADR-019
-  exception is not carried over), so work stops at the ADR-009 checkpoint before Task 10.
-  No Phase 3 work has started.
+  exception was not carried over) and the user then accepted this measured exception too
+  (ADR-022: ADR-008 superseded only for this Phase 2 case; rationale coverage
+  completeness + plain speed), so Phase 2 merges as-is. No Phase 3 work has started.
 - **Measured** (EmuBench, release build, this aarch64 device, interleaved medians over 7 runs
   per mode per workload per scale, alternating Java/Rust; exact invocation below). This is
   the Phase 2 gate table (ADR-020) and supersedes the Phase 1 table that preceded it here;
