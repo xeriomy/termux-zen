@@ -51,4 +51,23 @@ final class TerminalCore {
      * @return the number of bytes processed; the caller finishes the rest with emitCodePoint
      */
     static native int nativeRunCells(TerminalEmulator emulator, byte[] buffer, int offset, int length, long style);
+
+    /**
+     * Batch-prepare the render snapshot from the authoritative Java row fields.
+     *
+     * <p>This is its own JNI entry, called from Java's frame loop outside
+     * {@link #nativeAppend}: the append chunk mirror ({@code ChunkCtx} row vecs)
+     * is a write buffer for one append chunk, not a render snapshot, so there
+     * is no sync-out here — the Java {@code mText}/{@code mStyle} fields (and
+     * {@code getSpaceUsed()}) are the snapshot source. It fills the caller
+     * arrays for screen rows {@code 0..mScreenRows-1}: {@code used[r]} is that
+     * row's {@code getSpaceUsed()}, {@code texts[r][0..used[r])} is its text
+     * and {@code styles[r][0..mColumns)} are its styles. Copy regions are
+     * bounded by the target array lengths.
+     *
+     * <p>Reading the fields from the frame loop while the append thread may
+     * be writing them matches the pre-existing renderer's race profile
+     * against that thread; this entry does not change it.
+     */
+    static native void nativePrepareRows(TerminalEmulator emulator, char[][] texts, long[][] styles, int[] used);
 }

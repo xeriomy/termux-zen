@@ -25,7 +25,8 @@
 mod parser;
 
 use jni::objects::{
-    JByteArray, JCharArray, JClass, JFieldID, JLongArray, JMethodID, JObject, JObjectArray, JValue,
+    JByteArray, JCharArray, JClass, JFieldID, JIntArray, JLongArray, JMethodID, JObject,
+    JObjectArray, JValue,
 };
 use jni::signature::{Primitive, ReturnType};
 use jni::sys::{jboolean, jchar, jint, jlong};
@@ -1231,6 +1232,10 @@ struct Ids {
     /// a missing entry only makes the wide branch delegate via
     /// `emitAsciiRunSlow`, never the whole chunk.
     row_set_char: Option<JMethodID>,
+    /// `TerminalRow.getSpaceUsed()` for `nativePrepareRows`. Optional: a
+    /// missing entry only makes that row's prepared `used` stay 0, never
+    /// the append path.
+    row_space_used: Option<JMethodID>,
     emit: JMethodID,
     process_cp: JMethodID,
     slow: JMethodID,
@@ -1331,6 +1336,13 @@ fn init_ids(env: &mut JNIEnv) -> Option<Ids> {
             .ok()?,
         row_clear: env.get_method_id(&row_class, "clear", "(J)V").ok()?,
         row_set_char: match env.get_method_id(&row_class, "setChar", "(IIJ)V") {
+            Ok(id) => Some(id),
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        },
+        row_space_used: match env.get_method_id(&row_class, "getSpaceUsed", "()I") {
             Ok(id) => Some(id),
             Err(_) => {
                 let _ = env.exception_clear();
@@ -3986,6 +3998,282 @@ pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativeRunCells<'loc
     sync_out(&mut env, &emulator, &ids, &mut ctx);
     ctx.cleanup(&env);
     consumed
+}
+
+/// Batch render preparation: fills the caller's per-screen-row arrays from
+/// the authoritative Java row fields.
+///
+/// This is its own entry, called from Java's frame loop outside
+/// `nativeAppend` (see ADR-016's chunk mirror): the `ChunkCtx` row vecs are
+/// write buffers for one append chunk, not a render snapshot, so there is
+/// no sync-out here — the Java `mText`/`mStyle` fields and
+/// `TerminalRow.getSpaceUsed()` are the snapshot. Reading them while the
+/// append thread writes matches the pre-existing renderer's race profile
+/// against that thread, unchanged by this entry.
+///
+/// For each screen row `0..mScreenRows` (bounded defensively by the caller
+/// arrays' lengths): `used[r]` = the row's `getSpaceUsed()`,
+/// `texts[r][0..used)` = its text and `styles[r][0..mColumns)` = its styles,
+/// with every copy region bounded by `min(needed, source length, target
+/// length)` (Java allocation guarantees the target text length equals the
+/// row's `mText.length`, so in practice the full region copies). A row that
+/// is somehow null (or whose arrays/method call fail) leaves `used[r] = 0`
+/// and the loop continues with the next row.
+///
+/// The screen/lines refs are fetched once here and deleted before return
+/// (wrapper/inner split, as in `nativeAppend`).
+#[no_mangle]
+pub extern "system" fn Java_com_termux_terminal_TerminalCore_nativePrepareRows<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    emulator: JObject<'local>,
+    texts: JObjectArray<'local>,
+    styles: JObjectArray<'local>,
+    used: JIntArray<'local>,
+) {
+    let Some(ids) = init_ids(&mut env) else {
+        clear_pending_exception(&mut env);
+        return;
+    };
+    let Some((screen, lines)) = fetch_screen_lines(&mut env, &emulator, &ids) else {
+        clear_pending_exception(&mut env);
+        return;
+    };
+    native_prepare_rows_inner(&mut env, &ids, &screen, &lines, &texts, &styles, &used);
+    let _ = env.delete_local_ref(lines);
+    let _ = env.delete_local_ref(screen);
+}
+
+/// The body of `nativePrepareRows`, split out so the wrapper owns (and
+/// always deletes) the fetched screen/lines local refs.
+fn native_prepare_rows_inner<'local>(
+    env: &mut JNIEnv<'local>,
+    ids: &Ids,
+    screen: &JObject<'local>,
+    lines: &JObjectArray<'local>,
+    texts: &JObjectArray<'local>,
+    styles: &JObjectArray<'local>,
+    used_arr: &JIntArray<'local>,
+) {
+    let Some(total_rows) = get_i(env, screen, ids.total_rows) else {
+        clear_pending_exception(env);
+        return;
+    };
+    let Some(buf_rows) = get_i(env, screen, ids.buf_rows) else {
+        clear_pending_exception(env);
+        return;
+    };
+    let Some(cols) = get_i(env, screen, ids.buf_cols) else {
+        clear_pending_exception(env);
+        return;
+    };
+    let Some(first_row) = get_i(env, screen, ids.first_row) else {
+        clear_pending_exception(env);
+        return;
+    };
+    if total_rows <= 0 || buf_rows <= 0 || cols < 0 {
+        return;
+    }
+    let texts_len = match env.get_array_length(texts) {
+        Ok(n) => n,
+        Err(_) => {
+            clear_pending_exception(env);
+            return;
+        }
+    };
+    let styles_len = match env.get_array_length(styles) {
+        Ok(n) => n,
+        Err(_) => {
+            clear_pending_exception(env);
+            return;
+        }
+    };
+    let used_len = match env.get_array_length(used_arr) {
+        Ok(n) => n,
+        Err(_) => {
+            clear_pending_exception(env);
+            return;
+        }
+    };
+    // Defensive bound: never index past any caller array (Java allocates
+    // all three at mScreenRows, so this is buf_rows in practice).
+    let rows = buf_rows.min(texts_len).min(styles_len).min(used_len);
+    if rows <= 0 {
+        return;
+    }
+    let mut used_vals = vec![0i32; rows as usize];
+    let mut text_buf: Vec<jchar> = Vec::new();
+    let mut style_buf: Vec<jlong> = Vec::new();
+
+    for r in 0..rows {
+        let internal = internal_row(first_row, r, total_rows);
+        let row_obj = match env.get_object_array_element(lines, internal) {
+            Ok(o) => o,
+            Err(_) => {
+                clear_pending_exception(env);
+                continue;
+            }
+        };
+        if row_obj.is_null() {
+            let _ = env.delete_local_ref(row_obj);
+            continue;
+        }
+        let dst_text_obj = match env.get_object_array_element(texts, r) {
+            Ok(o) => o,
+            Err(_) => {
+                clear_pending_exception(env);
+                let _ = env.delete_local_ref(row_obj);
+                continue;
+            }
+        };
+        if dst_text_obj.is_null() {
+            let _ = env.delete_local_ref(dst_text_obj);
+            let _ = env.delete_local_ref(row_obj);
+            continue;
+        }
+        let dst_text = JCharArray::from(dst_text_obj);
+        let dst_style_obj = match env.get_object_array_element(styles, r) {
+            Ok(o) => o,
+            Err(_) => {
+                clear_pending_exception(env);
+                let _ = env.delete_local_ref(dst_text);
+                let _ = env.delete_local_ref(row_obj);
+                continue;
+            }
+        };
+        if dst_style_obj.is_null() {
+            let _ = env.delete_local_ref(dst_style_obj);
+            let _ = env.delete_local_ref(dst_text);
+            let _ = env.delete_local_ref(row_obj);
+            continue;
+        }
+        let dst_style = JLongArray::from(dst_style_obj);
+
+        let Some(space_used_id) = ids.row_space_used else {
+            let _ = env.delete_local_ref(dst_style);
+            let _ = env.delete_local_ref(dst_text);
+            let _ = env.delete_local_ref(row_obj);
+            continue;
+        };
+        // SAFETY: `space_used_id` is TerminalRow.getSpaceUsed()I of this
+        // row's class, called with no arguments as its signature requires.
+        let used_val = match unsafe {
+            env.call_method_unchecked(
+                &row_obj,
+                space_used_id,
+                ReturnType::Primitive(Primitive::Int),
+                &[],
+            )
+        } {
+            Ok(v) => match v.i() {
+                Ok(i) => i,
+                Err(_) => {
+                    clear_pending_exception(env);
+                    let _ = env.delete_local_ref(dst_style);
+                    let _ = env.delete_local_ref(dst_text);
+                    let _ = env.delete_local_ref(row_obj);
+                    continue;
+                }
+            },
+            Err(_) => {
+                clear_pending_exception(env);
+                let _ = env.delete_local_ref(dst_style);
+                let _ = env.delete_local_ref(dst_text);
+                let _ = env.delete_local_ref(row_obj);
+                continue;
+            }
+        };
+
+        let src_text_obj = get_o(env, &row_obj, ids.text);
+        let src_style_obj = get_o(env, &row_obj, ids.style);
+        let (src_text_obj, src_style_obj) = match (src_text_obj, src_style_obj) {
+            (Some(t), Some(s)) => (t, s),
+            (t, s) => {
+                clear_pending_exception(env);
+                if let Some(o) = t {
+                    let _ = env.delete_local_ref(o);
+                }
+                if let Some(o) = s {
+                    let _ = env.delete_local_ref(o);
+                }
+                let _ = env.delete_local_ref(dst_style);
+                let _ = env.delete_local_ref(dst_text);
+                let _ = env.delete_local_ref(row_obj);
+                continue;
+            }
+        };
+        let src_text = JCharArray::from(src_text_obj);
+        let src_style = JLongArray::from(src_style_obj);
+
+        let lens = (
+            env.get_array_length(&src_text),
+            env.get_array_length(&dst_text),
+            env.get_array_length(&src_style),
+            env.get_array_length(&dst_style),
+        );
+        let (src_text_len, dst_text_len, src_style_len, dst_style_len) =
+            match (lens.0, lens.1, lens.2, lens.3) {
+                (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
+                _ => {
+                    clear_pending_exception(env);
+                    let _ = env.delete_local_ref(src_style);
+                    let _ = env.delete_local_ref(src_text);
+                    let _ = env.delete_local_ref(dst_style);
+                    let _ = env.delete_local_ref(dst_text);
+                    let _ = env.delete_local_ref(row_obj);
+                    continue;
+                }
+            };
+
+        let mut ok = true;
+        let text_copy = (used_val.max(0) as usize)
+            .min(src_text_len.max(0) as usize)
+            .min(dst_text_len.max(0) as usize);
+        if text_copy > 0 {
+            text_buf.clear();
+            text_buf.resize(text_copy, 0);
+            if env
+                .get_char_array_region(&src_text, 0, &mut text_buf)
+                .is_err()
+                || env.set_char_array_region(&dst_text, 0, &text_buf).is_err()
+            {
+                ok = false;
+            }
+        }
+        if ok {
+            let style_copy = (cols as usize)
+                .min(src_style_len.max(0) as usize)
+                .min(dst_style_len.max(0) as usize);
+            if style_copy > 0 {
+                style_buf.clear();
+                style_buf.resize(style_copy, 0);
+                if env
+                    .get_long_array_region(&src_style, 0, &mut style_buf)
+                    .is_err()
+                    || env
+                        .set_long_array_region(&dst_style, 0, &style_buf)
+                        .is_err()
+                {
+                    ok = false;
+                }
+            }
+        }
+        if !ok {
+            clear_pending_exception(env);
+        }
+        let _ = env.delete_local_ref(src_style);
+        let _ = env.delete_local_ref(src_text);
+        let _ = env.delete_local_ref(dst_style);
+        let _ = env.delete_local_ref(dst_text);
+        let _ = env.delete_local_ref(row_obj);
+        if ok {
+            used_vals[r as usize] = used_val;
+        }
+    }
+
+    if env.set_int_array_region(used_arr, 0, &used_vals).is_err() {
+        clear_pending_exception(env);
+    }
 }
 
 #[cfg(test)]

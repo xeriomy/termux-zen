@@ -34,6 +34,27 @@ public final class TerminalBuffer {
     /** The index in the circular buffer where the visible screen starts. */
     private int mScreenFirstRow = 0;
 
+    /**
+     * The emulator owning this buffer, set by {@link TerminalEmulator} when it
+     * creates its main/alternate buffers; {@code null} for standalone buffers.
+     * Needed because the fixed native signature
+     * {@code nativePrepareRows(TerminalEmulator, ...)} takes the emulator
+     * (from which Rust fetches the screen), while {@link #prepareDisplayRows()}
+     * is a no-arg buffer method. Standalone buffers fall back to the Java fill.
+     */
+    TerminalEmulator mEmulator;
+
+    /**
+     * Reusable render-preparation snapshot filled by {@link #prepareDisplayRows()}:
+     * per screen row, text chars, per-column styles and {@code getSpaceUsed()}.
+     * A snapshot only — the {@link TerminalRow} fields stay authoritative and
+     * callers must not mutate these arrays. Public so the renderer in
+     * {@code com.termux.view} can read them (like {@code TerminalRow.mText}).
+     */
+    public char[][] mPreparedRowTexts;
+    public long[][] mPreparedRowStyles;
+    public int[] mPreparedRowUsed;
+
 
     /**
      * The {@link TerminalSixel} if a sixel command is being processed, from which the final
@@ -519,6 +540,72 @@ public final class TerminalBuffer {
 
     public TerminalRow allocateFullLineIfNecessary(int row) {
         return (mLines[row] == null) ? (mLines[row] = new TerminalRow(mColumns, 0)) : mLines[row];
+    }
+
+    /**
+     * Fill the reusable prepared arrays with a snapshot of the screen rows
+     * {@code 0..mScreenRows-1} from the authoritative {@link TerminalRow}
+     * fields: {@code mPreparedRowUsed[r]} is the row's {@code getSpaceUsed()},
+     * {@code mPreparedRowTexts[r][0..used)} its text and
+     * {@code mPreparedRowStyles[r][0..mColumns)} its styles. The prepared
+     * arrays are a snapshot for the renderer; tests keep reading the fields.
+     *
+     * <p>Every screen row is allocated first, preserving the row-allocation
+     * side effect the renderer's per-row loop used to have. Outer arrays are
+     * (re)allocated lazily when their length stops matching {@code mScreenRows};
+     * a row's style array is reallocated when its length stops matching
+     * {@code mColumns}, and a row's text array when its length stops matching
+     * that row's {@code mText.length} — not only on resize, because
+     * {@code TerminalRow.setChar} grows {@code mText} on combining inserts.
+     *
+     * <p>Called from the frame loop outside {@code nativeAppend}, so no
+     * append-mirror sync-out applies: the Java fields are the snapshot. Rust
+     * fills the arrays via {@code nativePrepareRows} when the core is enabled
+     * and this buffer is the emulator's active screen (the native entry reads
+     * the screen through the emulator); otherwise the identical contents are
+     * filled here in Java, which is also the kill-switch path. Reading the
+     * fields concurrently with the append thread matches the renderer's
+     * pre-existing race profile, unchanged by this snapshot.
+     */
+    public void prepareDisplayRows() {
+        for (int r = 0; r < mScreenRows; r++)
+            allocateFullLineIfNecessary(externalToInternalRow(r));
+
+        if (mPreparedRowTexts == null || mPreparedRowTexts.length != mScreenRows)
+            mPreparedRowTexts = new char[mScreenRows][];
+        if (mPreparedRowStyles == null || mPreparedRowStyles.length != mScreenRows)
+            mPreparedRowStyles = new long[mScreenRows][];
+        if (mPreparedRowUsed == null || mPreparedRowUsed.length != mScreenRows)
+            mPreparedRowUsed = new int[mScreenRows];
+
+        for (int r = 0; r < mScreenRows; r++) {
+            TerminalRow row = mLines[externalToInternalRow(r)];
+            if (mPreparedRowTexts[r] == null || mPreparedRowTexts[r].length != row.mText.length)
+                mPreparedRowTexts[r] = new char[row.mText.length];
+            if (mPreparedRowStyles[r] == null || mPreparedRowStyles[r].length != mColumns)
+                mPreparedRowStyles[r] = new long[mColumns];
+        }
+
+        if (TerminalCore.enabled() && mEmulator != null && mEmulator.getScreen() == this) {
+            TerminalCore.nativePrepareRows(mEmulator, mPreparedRowTexts, mPreparedRowStyles, mPreparedRowUsed);
+            return;
+        }
+
+        for (int r = 0; r < mScreenRows; r++) {
+            TerminalRow row = mLines[externalToInternalRow(r)];
+            if (row == null) {
+                mPreparedRowUsed[r] = 0;
+                continue;
+            }
+            int used = row.getSpaceUsed();
+            mPreparedRowUsed[r] = used;
+            int textCopy = Math.min(Math.max(used, 0),
+                    Math.min(mPreparedRowTexts[r].length, row.mText.length));
+            System.arraycopy(row.mText, 0, mPreparedRowTexts[r], 0, textCopy);
+            int styleCopy = Math.min(mColumns,
+                    Math.min(mPreparedRowStyles[r].length, row.mStyle.length));
+            System.arraycopy(row.mStyle, 0, mPreparedRowStyles[r], 0, styleCopy);
+        }
     }
 
     public void setChar(int column, int row, int codePoint, long style) {

@@ -497,6 +497,10 @@ public final class TerminalEmulator {
         mSession = session;
         mScreen = mMainBuffer = new TerminalBuffer(client, columns, getTerminalTranscriptRows(transcriptRows), rows);
         mAltBuffer = new TerminalBuffer(client, columns, rows, rows);
+        // Back-reference so TerminalBuffer.prepareDisplayRows() can call the
+        // fixed nativePrepareRows(TerminalEmulator, ...) entry on its owner.
+        mMainBuffer.mEmulator = this;
+        mAltBuffer.mEmulator = this;
         mClient = client;
         mRows = rows;
         mColumns = columns;
