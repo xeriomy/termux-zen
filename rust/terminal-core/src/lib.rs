@@ -1330,7 +1330,7 @@ fn init_ids(env: &mut JNIEnv) -> Option<Ids> {
             )
             .ok()?,
         row_clear: env.get_method_id(&row_class, "clear", "(J)V").ok()?,
-        row_set_char: match env.get_method_id(&row_class, "setChar", "(IJI)V") {
+        row_set_char: match env.get_method_id(&row_class, "setChar", "(IIJ)V") {
             Ok(id) => Some(id),
             Err(_) => {
                 let _ = env.exception_clear();
@@ -3088,6 +3088,28 @@ fn wide_cell_action(b: u8, col: i32, right: i32) -> WideCellAction {
     }
 }
 
+/// Mirrors `TerminalEmulator.emitCodePoint`'s footer for width-1 code points
+/// exactly (Java `if (autoWrap && displayWidth > 0) mAboutToAutoWrap =
+/// (mCursorCol == mRightMargin - displayWidth);` then
+/// `mCursorCol = Math.min(mCursorCol + displayWidth, mRightMargin - 1);`),
+/// plus the writer's `mLastEmittedCodePoint` bookkeeping. With autowrap off
+/// the about flag is unchanged — it can be true mid-row in Java state loaded
+/// into the mirror (CBT/DECBI/resize preserve it), and it steers the
+/// combining-char offset of the next delegated code point. `at_last_col` is
+/// whether the (last) code point was written at `right - 1`; `advance` is the
+/// total width written (1 per cell, the batch length for a Ready batch —
+/// Java's per-cell clamp equals one clamp of the monotone total). Callers
+/// `ensure_autowrap` first so `st.autowrap` is the loaded dec-flag bit.
+fn advance_after_emit(st: &mut RunState, code_point: i32, at_last_col: bool, advance: i32) {
+    if st.autowrap {
+        st.about = at_last_col;
+    }
+    st.col = (st.col + advance).min(st.right - 1);
+    st.last_emitted = code_point;
+    st.last_emitted_dirty = true;
+    st.cursor_dirty = true;
+}
+
 /// Writes `bytes` at `col` of the buffered row: chars into the text vec,
 /// `style` into the style vec, marking the row dirty for the next sync-out.
 /// No JNI at all.
@@ -3602,6 +3624,7 @@ fn run_cells_inner<'local>(
                     // the snapshot, and setChar may have replaced its text
                     // array).
                     if sync_out_row(env, &mut ctx.cache) {
+                        ensure_autowrap(env, emu, ids, &mut ctx.st);
                         let seq_start = i;
                         let mut failed = false;
                         while i < len {
@@ -3635,19 +3658,7 @@ fn run_cells_inner<'local>(
                                 failed = true;
                                 break;
                             }
-                            // Mirror the Ready path's per-cell advance (which is
-                            // emitCodePoint's for a width-1 code point): mid-row
-                            // clears the wrap flag, the last column arms it when
-                            // autowrap is on, the cursor stays mirror-only.
-                            if is_last {
-                                ctx.st.about = ctx.st.autowrap;
-                            } else {
-                                ctx.st.about = false;
-                                ctx.st.col += 1;
-                            }
-                            ctx.st.last_emitted = cell_b as i32;
-                            ctx.st.last_emitted_dirty = true;
-                            ctx.st.cursor_dirty = true;
+                            advance_after_emit(&mut ctx.st, cell_b as i32, is_last, 1);
                             i += 1;
                             if is_last {
                                 break;
@@ -3724,15 +3735,12 @@ fn run_cells_inner<'local>(
             Fetch::Error => break,
         }
         if ctx.st.col == ctx.st.right - 1 {
-            // The last column: write it and arm (or keep cleared) the pending-wrap flag,
-            // exactly as emitCodePoint leaves it for a width-1 character.
+            // The last column: write it, then the shared emitCodePoint footer
+            // advance (autowrap was ensured at the loop top for this column).
             if !write_cells(&mut ctx.cache, ctx.st.col, &[b], style) {
                 break;
             }
-            ctx.st.about = ctx.st.autowrap;
-            ctx.st.last_emitted = b as i32;
-            ctx.st.last_emitted_dirty = true;
-            ctx.st.cursor_dirty = true;
+            advance_after_emit(&mut ctx.st, b as i32, true, 1);
             i += 1;
             continue;
         }
@@ -3750,11 +3758,8 @@ fn run_cells_inner<'local>(
         if !write_cells(&mut ctx.cache, ctx.st.col, &bytes[i..i + n], style) {
             break;
         }
-        ctx.st.about = false;
-        ctx.st.last_emitted = bytes[i + n - 1] as i32;
-        ctx.st.last_emitted_dirty = true;
-        ctx.st.cursor_dirty = true;
-        ctx.st.col += n as i32;
+        ensure_autowrap(env, emu, ids, &mut ctx.st);
+        advance_after_emit(&mut ctx.st, bytes[i + n - 1] as i32, false, n as i32);
         i += n;
     }
     i as i32
@@ -3951,6 +3956,68 @@ mod tests {
         assert_eq!(wide_cell_action(b'a', 5, 5), WideCellAction::Stop);
         assert_eq!(wide_cell_action(b'a', 6, 5), WideCellAction::Stop);
         assert_eq!(wide_cell_action(b'a', 0, 0), WideCellAction::Stop);
+    }
+
+    #[test]
+    fn emit_footer_mirrors_java_about_and_col() {
+        // TerminalEmulator.emitCodePoint's footer for a width-1 code point:
+        //   if (autoWrap) mAboutToAutoWrap = (mCursorCol == mRightMargin - 1);
+        //   mCursorCol = Math.min(mCursorCol + 1, mRightMargin - 1);
+        // With autowrap off the flag is left unchanged — CBT/DECBI/resize can
+        // leave about=true with the cursor mid-row, and the next width-1 cell
+        // must preserve it (it steers the combining-char offset).
+        fn st(autowrap: bool, about: bool, col: i32) -> RunState {
+            RunState {
+                autowrap,
+                about,
+                col,
+                right: 5,
+                ..RunState::default()
+            }
+        }
+        // Autowrap off, mid-row: about preserved (true stays true).
+        let mut s = st(false, true, 0);
+        advance_after_emit(&mut s, b'x' as i32, false, 1);
+        assert!(s.about);
+        assert_eq!(s.col, 1);
+        assert_eq!(s.last_emitted, b'x' as i32);
+        assert!(s.last_emitted_dirty && s.cursor_dirty);
+        // Autowrap off, mid-row: false stays false.
+        let mut s = st(false, false, 2);
+        advance_after_emit(&mut s, b'y' as i32, false, 1);
+        assert!(!s.about);
+        assert_eq!(s.col, 3);
+        // Autowrap on, mid-row: clears about.
+        let mut s = st(true, true, 0);
+        advance_after_emit(&mut s, b'x' as i32, false, 1);
+        assert!(!s.about);
+        assert_eq!(s.col, 1);
+        // Autowrap on, last column: arms about, col clamped at right - 1.
+        let mut s = st(true, false, 4);
+        advance_after_emit(&mut s, b'z' as i32, true, 1);
+        assert!(s.about);
+        assert_eq!(s.col, 4);
+        // Autowrap off, last column: about preserved either way, col clamped.
+        let mut s = st(false, true, 4);
+        advance_after_emit(&mut s, b'z' as i32, true, 1);
+        assert!(s.about);
+        assert_eq!(s.col, 4);
+        let mut s = st(false, false, 4);
+        advance_after_emit(&mut s, b'z' as i32, true, 1);
+        assert!(!s.about);
+        assert_eq!(s.col, 4);
+        // Batch advance (the Ready path's multi-cell form): the footer applies
+        // once with the batch's last code point and total advance; autowrap on
+        // clears about (no batch cell is at the last column), off preserves.
+        let mut s = st(true, true, 0);
+        advance_after_emit(&mut s, b'c' as i32, false, 3);
+        assert!(!s.about);
+        assert_eq!(s.col, 3);
+        assert_eq!(s.last_emitted, b'c' as i32);
+        let mut s = st(false, true, 0);
+        advance_after_emit(&mut s, b'c' as i32, false, 3);
+        assert!(s.about);
+        assert_eq!(s.col, 3);
     }
 
     // --- Parser-driven scanner tests (Task 2) ---

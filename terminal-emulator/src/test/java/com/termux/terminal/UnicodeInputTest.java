@@ -133,4 +133,16 @@ public class UnicodeInputTest extends TerminalTestCase {
 		enterString("a枝").assertLinesAre("枝a", "   ", "   ");
 	}
 
+	public void testWideRowWritePreservesAboutWhenAutowrapOff() {
+		// "枝abc" leaves the cursor at the last column with mAboutToAutoWrap set;
+		// CBT (ESC[Z) moves the cursor to column 0 without clearing the flag.
+		// With autowrap then disabled, emitCodePoint's footer leaves the flag
+		// untouched, so the following combining character (U+0301) must attach
+		// at column 1 (no combining offset), not to the 'x' at column 0.
+		withTerminalSized(5, 2).enterString("枝abc").enterString("\033[Z").enterString("\033[?7l")
+			.enterString("x").enterString("\u0301")
+			.assertLinesAre("x \u0301abc", "     ")
+			.assertCursorAt(0, 1);
+	}
+
 }
