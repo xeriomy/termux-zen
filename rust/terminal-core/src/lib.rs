@@ -3205,6 +3205,10 @@ fn scroll_safe(st: &RunState) -> bool {
         && st.buf_cols == st.emu_cols
         && st.buf_rows == st.emu_rows
         && st.total_rows > 0
+        // The blank-source inverse assumes each copy length is below the
+        // ring size (a bijective permutation); a buffer taller than the
+        // ring delegates whole rather than risk validating the wrong row.
+        && st.buf_rows <= st.total_rows
         && st.emu_rows > 0
 }
 
@@ -3676,13 +3680,21 @@ fn run_cells_inner<'local>(
                     style,
                 );
                 ctx.cache.invalidate(env);
-                if ok {
+                if ok && ctx.st.row == ctx.st.bottom - 1 {
                     seed_row_cache(env, blank_obj, ids, &ctx.st, style, &mut ctx.cache);
                 } else {
                     let _ = env.delete_local_ref(blank_obj);
-                    // Scroll applied but the blanking failed: Java writes this character at
-                    // the synced post-wrap cursor (or propagates the exception).
-                    break 'outer;
+                    if !ok {
+                        // Scroll applied but the blanking failed: Java writes this character
+                        // at the synced post-wrap cursor (or propagates the exception).
+                        break 'outer;
+                    }
+                    // The wrap scroll leaves the cursor row unchanged and the
+                    // blank row sits at `bottom - 1`; seeding it under a
+                    // cursor row below the region would write the next
+                    // character into the blank row instead of the cursor's
+                    // fixed-band row. The cache stays invalidated, so the
+                    // fall-through fetch loads the row at `st.row`.
                 }
             } else {
                 if !sync_out_row(env, &mut ctx.cache) {
@@ -4418,6 +4430,17 @@ mod tests {
             emu_rows: 0,
             buf_rows: 0,
             bottom: 0,
+            ..full
+        }));
+        // A buffer taller than the ring has no bijective copy permutation:
+        // the blank-source inverse could validate the wrong row, so the
+        // shape delegates whole.
+        assert!(!scroll_safe(&RunState {
+            total_rows: 2,
+            buf_rows: 3,
+            emu_rows: 3,
+            top: 2,
+            bottom: 3,
             ..full
         }));
     }
