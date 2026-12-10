@@ -2778,7 +2778,15 @@ fn inline_breaks<'local>(
                             clear_pending_exception(env);
                             break;
                         };
-                        let ok = apply_scroll(env, ids, &mut ctx.st, &blank_obj, new_first, style);
+                        let ok = apply_scroll(
+                            env,
+                            ids,
+                            &ctx.lines,
+                            &mut ctx.st,
+                            &blank_obj,
+                            new_first,
+                            style,
+                        );
                         ctx.cache.invalidate(env);
                         ctx.st.row = new_row;
                         ctx.st.about = false;
@@ -3180,23 +3188,79 @@ fn linefeed_action(row: i32, emu_rows: i32, bottom: i32) -> Linefeed {
     }
 }
 
-/// Whether the whole-screen scroll can be done by the ring bump alone: no margins anywhere, so
-/// both `blockCopyLinesDown` calls are empty and the emulator takes its `scrollDownOneLine`
-/// branch instead of the horizontal-margin block copy.
+/// Whether `TerminalBuffer.scrollDownOneLine(mTopMargin, mBottomMargin, style)` can be
+/// reproduced inline: no horizontal margins (the emulator would take its
+/// `blockCopy`-characters branch, growing no transcript), a valid vertical
+/// region `0 <= top < bottom <= emu_rows` (Java throws otherwise), and buffer
+/// dimensions matching the emulator's. Any vertical region is fine: the fixed
+/// top/bottom bands are preserved by the reference rotation in
+/// [`block_copy_lines_down`], exactly as Java's two `blockCopyLinesDown` calls
+/// preserve them; for the full-screen region both calls are empty.
 fn scroll_safe(st: &RunState) -> bool {
     st.left == 0
         && st.right == st.emu_cols
-        && st.top == 0
-        && st.bottom == st.emu_rows
+        && st.top >= 0
+        && st.top < st.bottom
+        && st.bottom <= st.emu_rows
         && st.buf_cols == st.emu_cols
         && st.buf_rows == st.emu_rows
         && st.total_rows > 0
         && st.emu_rows > 0
 }
 
+/// Ring index in `[0, total_rows)` for any (possibly negative or over-large)
+/// ring coordinate. Callers guarantee `total_rows > 0` ([`scroll_safe`]).
+fn ring_index(x: i32, total_rows: i32) -> i32 {
+    x.rem_euclid(total_rows)
+}
+
+/// The pre-scroll slot whose row object lands in `dest` after one Java
+/// `blockCopyLinesDown(src_internal, len)`: that copy saves the row at
+/// `src_internal + len`, shifts rows `src_internal .. src_internal + len - 1`
+/// one slot down, and stores the saved row at `src_internal` (all mod the
+/// ring size). Pure inverse of that permutation for a single destination.
+fn block_copy_down_source(dest: i32, src_internal: i32, len: i32, total_rows: i32) -> i32 {
+    if len <= 0 || total_rows <= 0 {
+        return dest;
+    }
+    let src = ring_index(src_internal, total_rows);
+    if dest == src {
+        return ring_index(src_internal + len, total_rows);
+    }
+    // Destinations `src + i + 1` for `i` in `0..len` hold the row previously
+    // at `src + i`, i.e. one slot below the destination in ring order.
+    let offset = ring_index(dest - src, total_rows);
+    if offset >= 1 && offset <= len {
+        return ring_index(dest - 1, total_rows);
+    }
+    dest
+}
+
+/// The pre-scroll ring slot holding the row `scrollDownOneLine` will clear:
+/// the blank row is `externalToInternalRow(bottom - 1)` computed after the
+/// ring bump, and the two `blockCopyLinesDown` calls run before the bump, so
+/// the cleared row is the one those copies move into that slot. For the
+/// full-screen region this is `(first_row + buf_rows) % total_rows`, the
+/// slot the old precheck read; with a short bottom margin it is the row
+/// previously just below the screen; with a small ring it can be a row the
+/// fixed-top copy placed there. Pure, so the precheck can validate (exists,
+/// no bitmap) the exact object Java would clear before anything mutates.
+fn scroll_blank_source(st: &RunState, new_first: i32) -> i32 {
+    let blank_dest = internal_row(new_first, st.bottom - 1, st.total_rows);
+    let after_bottom_copy = block_copy_down_source(
+        blank_dest,
+        internal_row(st.first_row, st.bottom, st.total_rows),
+        st.buf_rows - st.bottom,
+        st.total_rows,
+    );
+    block_copy_down_source(after_bottom_copy, st.first_row, st.top, st.total_rows)
+}
+
 /// Pre-checks an inline scroll without mutating anything: the blank row that the scroll would
-/// clear must already exist (Java would allocate it) and must not carry a terminal bitmap
-/// (Java would first remove scrolled-out bitmaps). Returns the blank row and the new first row.
+/// clear (the pre-scroll slot [`scroll_blank_source`] computes, whose row the two
+/// `blockCopyLinesDown` calls move into the cleared slot) must already exist (Java would
+/// allocate it) and must not carry a terminal bitmap (Java would first remove scrolled-out
+/// bitmaps). Returns that blank row object and the new first row.
 fn scroll_precheck<'local>(
     env: &mut JNIEnv<'local>,
     emu: &JObject,
@@ -3210,7 +3274,7 @@ fn scroll_precheck<'local>(
         return None;
     }
     let new_first = (st.first_row + 1) % st.total_rows;
-    let blank_internal = internal_row(new_first, st.bottom - 1, st.total_rows);
+    let blank_internal = scroll_blank_source(st, new_first);
     let obj = env.get_object_array_element(lines, blank_internal).ok()?;
     if obj.is_null() {
         let _ = env.delete_local_ref(obj);
@@ -3223,19 +3287,86 @@ fn scroll_precheck<'local>(
     Some((obj, new_first))
 }
 
-/// Applies the inline scroll pre-checked by `scroll_precheck`: updates the mirrored scroll
-/// counter, ring position and transcript count (written back by the next flush), then blanks
-/// the newly exposed bottom row by calling Java's own `TerminalRow.clear`, whose
-/// `Arrays.fill` needs no array pinning from here. The blank row reference stays with the
-/// caller, which seeds the row cache with it.
+/// Reproduces Java's `TerminalBuffer.blockCopyLinesDown(srcInternal, len)` on the
+/// `mLines` ring: save the row at `srcInternal + len`, shift rows
+/// `srcInternal .. srcInternal + len - 1` one slot down (bottom to top), and store the
+/// saved row at `srcInternal` — references move, contents and wrap/bitmap flags travel
+/// with their row objects, exactly as in Java. Null slots move as nulls. Returns false
+/// with any JNI exception left pending for the caller to propagate.
+fn block_copy_lines_down(
+    env: &mut JNIEnv,
+    lines: &JObjectArray,
+    src_internal: i32,
+    len: i32,
+    total_rows: i32,
+) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if len < 0 || total_rows <= 0 {
+        return false;
+    }
+    let start = len - 1;
+    let overwritten_idx = ring_index(src_internal + start + 1, total_rows);
+    let overwritten = match env.get_object_array_element(lines, overwritten_idx) {
+        Ok(o) => o,
+        Err(_) => return false,
+    };
+    for i in (0..=start).rev() {
+        let src_idx = ring_index(src_internal + i, total_rows);
+        let dst_idx = ring_index(src_internal + i + 1, total_rows);
+        let obj = match env.get_object_array_element(lines, src_idx) {
+            Ok(o) => o,
+            Err(_) => {
+                let _ = env.delete_local_ref(overwritten);
+                return false;
+            }
+        };
+        let r = env.set_object_array_element(lines, dst_idx, &obj);
+        let _ = env.delete_local_ref(obj);
+        if r.is_err() {
+            let _ = env.delete_local_ref(overwritten);
+            return false;
+        }
+    }
+    let r = env.set_object_array_element(lines, ring_index(src_internal, total_rows), &overwritten);
+    let _ = env.delete_local_ref(overwritten);
+    r.is_ok()
+}
+
+/// Applies the inline scroll pre-checked by `scroll_precheck`, mirroring Java's
+/// `TerminalBuffer.scrollDownOneLine(top, bottom, style)` write for write: first the two
+/// `blockCopyLinesDown` rotations that keep the fixed top/bottom bands in place (both
+/// empty for the full-screen region, the old ring-bump-only case), then the mirrored
+/// scroll counter, ring position and transcript count (written back by the next flush;
+/// Java bumps the ring and grows the transcript — capped at `total_rows - buf_rows —
+/// on every region scroll, not only full-screen ones), and finally blanks the newly
+/// exposed region-bottom row by calling Java's own `TerminalRow.clear`, whose
+/// `Arrays.fill` needs no array pinning from here. The blank row reference stays with
+/// the caller, which seeds the row cache with it.
 fn apply_scroll(
     env: &mut JNIEnv,
     ids: &Ids,
+    lines: &JObjectArray,
     st: &mut RunState,
     blank_obj: &JObject,
     new_first: i32,
     style: jlong,
 ) -> bool {
+    let old_first = st.first_row;
+    if !block_copy_lines_down(env, lines, old_first, st.top, st.total_rows) {
+        return false;
+    }
+    let bottom_src = internal_row(old_first, st.bottom, st.total_rows);
+    if !block_copy_lines_down(
+        env,
+        lines,
+        bottom_src,
+        st.buf_rows - st.bottom,
+        st.total_rows,
+    ) {
+        return false;
+    }
     st.scroll_counter += 1;
     st.first_row = new_first;
     if st.active_transcript < st.total_rows - st.buf_rows {
@@ -3310,10 +3441,10 @@ fn writer_scroll_precheck<'local>(
 
 /// Writes a fast run (printable ASCII plus CR/LF/VT/FF in the ground state)
 /// into the buffered row vecs, doing linefeeds, pending wraps and
-/// whole-screen scrolls inline against the chunk mirror (ADR-016).
+/// scroll-region scrolls inline against the chunk mirror (ADR-016).
 ///
-/// Every case the fast path cannot reproduce exactly (scroll regions,
-/// horizontal margins, a bitmap row, an unallocated blank row, any JNI
+/// Every case the fast path cannot reproduce exactly (horizontal margins,
+/// a bitmap blank row, an unallocated blank row, any JNI
 /// error) is handed back to Java
 /// (`emitCodePoint` / `processCodePoint` / `emitAsciiRunSlow`) through
 /// `writer_delegate`, which syncs out first and invalidates the mirror for
@@ -3385,8 +3516,15 @@ fn run_cells_inner<'local>(
                 Linefeed::ScrollThenRow(new_row) => {
                     match writer_scroll_precheck(env, emu, ids, ctx) {
                         Some((blank_obj, new_first)) => {
-                            let ok =
-                                apply_scroll(env, ids, &mut ctx.st, &blank_obj, new_first, style);
+                            let ok = apply_scroll(
+                                env,
+                                ids,
+                                &ctx.lines,
+                                &mut ctx.st,
+                                &blank_obj,
+                                new_first,
+                                style,
+                            );
                             ctx.cache.invalidate(env);
                             ctx.st.row = new_row;
                             ctx.st.about = false;
@@ -3528,7 +3666,15 @@ fn run_cells_inner<'local>(
             ctx.st.cursor_dirty = true;
             if needs_scroll {
                 let (blank_obj, new_first) = pending_blank.take().unwrap();
-                let ok = apply_scroll(env, ids, &mut ctx.st, &blank_obj, new_first, style);
+                let ok = apply_scroll(
+                    env,
+                    ids,
+                    &ctx.lines,
+                    &mut ctx.st,
+                    &blank_obj,
+                    new_first,
+                    style,
+                );
                 ctx.cache.invalidate(env);
                 if ok {
                     seed_row_cache(env, blank_obj, ids, &ctx.st, style, &mut ctx.cache);
@@ -4206,7 +4352,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_scroll_needs_full_screen_margins() {
+    fn inline_scroll_allows_valid_vertical_regions() {
         let full = RunState {
             left: 0,
             right: 80,
@@ -4220,11 +4366,93 @@ mod tests {
             ..Default::default()
         };
         assert!(scroll_safe(&full));
-        // A scroll region must go through Java.
-        assert!(!scroll_safe(&RunState { bottom: 10, ..full }));
-        // Horizontal margins must go through Java.
+        // Vertical scroll regions are reproduced inline (Task 7): a fixed
+        // top band, a fixed bottom band, or both.
+        assert!(scroll_safe(&RunState { top: 5, ..full }));
+        assert!(scroll_safe(&RunState { bottom: 10, ..full }));
+        assert!(scroll_safe(&RunState {
+            top: 5,
+            bottom: 10,
+            ..full
+        }));
+        assert!(scroll_safe(&RunState {
+            top: 23,
+            bottom: 24,
+            ..full
+        }));
+        // An empty or inverted region delegates (Java throws on it).
+        assert!(!scroll_safe(&RunState {
+            top: 10,
+            bottom: 10,
+            ..full
+        }));
+        assert!(!scroll_safe(&RunState {
+            top: 11,
+            bottom: 10,
+            ..full
+        }));
+        assert!(!scroll_safe(&RunState { top: -1, ..full }));
+        assert!(!scroll_safe(&RunState {
+            top: 0,
+            bottom: 0,
+            ..full
+        }));
+        assert!(!scroll_safe(&RunState { bottom: 25, ..full }));
+        // Horizontal margins must go through Java (the blockCopy-char path).
         assert!(!scroll_safe(&RunState { right: 40, ..full }));
         assert!(!scroll_safe(&RunState { left: 1, ..full }));
+        // Dimension mismatches delegate.
+        assert!(!scroll_safe(&RunState {
+            buf_cols: 40,
+            ..full
+        }));
+        assert!(!scroll_safe(&RunState {
+            buf_rows: 20,
+            ..full
+        }));
+        assert!(!scroll_safe(&RunState {
+            total_rows: 0,
+            ..full
+        }));
+        assert!(!scroll_safe(&RunState {
+            emu_rows: 0,
+            buf_rows: 0,
+            bottom: 0,
+            ..full
+        }));
+    }
+
+    #[test]
+    fn scroll_blank_source_tracks_java_copies() {
+        fn st(first: i32, top: i32, bottom: i32, buf_rows: i32, total: i32) -> RunState {
+            RunState {
+                first_row: first,
+                top,
+                bottom,
+                buf_rows,
+                total_rows: total,
+                ..Default::default()
+            }
+        }
+        // Full screen: both copies empty, the cleared row is the slot just
+        // below the old screen, `(first + buf_rows) % total`.
+        assert_eq!(scroll_blank_source(&st(0, 0, 4, 4, 8), 1), 4);
+        assert_eq!(scroll_blank_source(&st(1998, 0, 24, 24, 2000), 1999), 22);
+        // Fixed top band only: the bottom copy is empty and the top copy
+        // does not reach the cleared slot.
+        assert_eq!(scroll_blank_source(&st(2, 1, 4, 4, 8), 3), 6);
+        // Fixed bottom band only: the bottom copy moves the row previously
+        // just below the screen into the cleared slot.
+        assert_eq!(scroll_blank_source(&st(2, 0, 3, 4, 8), 3), 6);
+        // Both bands fixed in a large ring.
+        assert_eq!(scroll_blank_source(&st(2, 1, 3, 4, 8), 3), 6);
+        // Ring as small as the screen (alt buffer): the fixed-top copy
+        // wraps its saved row into the cleared slot, so the cleared row is
+        // the one previously at `first + top`, not at `first`.
+        assert_eq!(scroll_blank_source(&st(0, 1, 4, 4, 4), 1), 1);
+        // Both copies wrap a small ring; hand-simulated origins
+        // [0,1,2,3] -> copies -> slot of external row 1 holds origin 0.
+        assert_eq!(scroll_blank_source(&st(3, 1, 2, 4, 4), 0), 0);
     }
 
     // --- Completed in-chunk CSI candidates (Task 3) ---

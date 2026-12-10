@@ -164,4 +164,26 @@ public class ScrollRegionTest extends TerminalTestCase {
 		}
 	}
 
+	/**
+	 * A linefeed at the bottom of a scroll region in the middle of a fast
+	 * printable run (not a leading break) must scroll only the region,
+	 * keeping the fixed bands in place. The preamble scrolls the full
+	 * screen four times so every ring slot is allocated (the inline scroll
+	 * delegates while the blank row is still unallocated) and the
+	 * transcript is at its cap, so the region scroll grows no history: the
+	 * row leaving the region top becomes the newest transcript row and the
+	 * row formerly just below the screen is blanked to receive the next
+	 * line. Expected values are the pure-Java outcomes in both modes.
+	 */
+	public void testScrollRegionLinefeedInsideFastRun() {
+		withTerminalSized(3, 4)
+			.enterString("111\r\n222\r\n333\r\n444\r\n555\r\n666\r\n777\r\n888")
+			.assertLinesAre("555", "666", "777", "888");
+		enterString("\033[2;3r").assertCursorAt(0, 0);
+		enterString("AAA\r\nBBB\r\nCCC\r\nDDD")
+			.assertLinesAre("AAA", "CCC", "DDD", "888")
+			.assertHistoryStartsWith("BBB", "444");
+		assertCursorAt(2, 2);
+	}
+
 }
