@@ -1227,6 +1227,10 @@ struct Ids {
     effect: JFieldID,
     main_buffer: JFieldID,
     row_clear: JMethodID,
+    /// `TerminalRow.setChar(int, int, long)` for wide-row cells. Optional:
+    /// a missing entry only makes the wide branch delegate via
+    /// `emitAsciiRunSlow`, never the whole chunk.
+    row_set_char: Option<JMethodID>,
     emit: JMethodID,
     process_cp: JMethodID,
     slow: JMethodID,
@@ -1326,6 +1330,13 @@ fn init_ids(env: &mut JNIEnv) -> Option<Ids> {
             )
             .ok()?,
         row_clear: env.get_method_id(&row_class, "clear", "(J)V").ok()?,
+        row_set_char: match env.get_method_id(&row_class, "setChar", "(IJI)V") {
+            Ok(id) => Some(id),
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        },
         emit: env
             .get_method_id(&emu_class, "emitCodePoint", "(I)V")
             .ok()?,
@@ -3053,6 +3064,30 @@ fn fetch_row<'local>(
     Fetch::Ready
 }
 
+/// Per-cell decision for applying one byte to a wide row through
+/// `TerminalRow.setChar`: printable ASCII inside the writable range is a
+/// setChar cell; the cell at the last column additionally ends the sequence
+/// so the writer loop's pending-wrap handling owns the next byte. Anything
+/// else stops the sequence (CR/LF/VT/FF are handled by the loop's own arms
+/// before the fetch, columns outside the range are delegated by the loop).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum WideCellAction {
+    SetChar,
+    SetCharLast,
+    Stop,
+}
+
+fn wide_cell_action(b: u8, col: i32, right: i32) -> WideCellAction {
+    if !is_printable(b) || col < 0 || col >= right {
+        return WideCellAction::Stop;
+    }
+    if col == right - 1 {
+        WideCellAction::SetCharLast
+    } else {
+        WideCellAction::SetChar
+    }
+}
+
 /// Writes `bytes` at `col` of the buffered row: chars into the text vec,
 /// `style` into the style vec, marking the row dirty for the next sync-out.
 /// No JNI at all.
@@ -3256,13 +3291,17 @@ fn writer_scroll_precheck<'local>(
 /// whole-screen scrolls inline against the chunk mirror (ADR-016).
 ///
 /// Every case the fast path cannot reproduce exactly (scroll regions,
-/// horizontal margins, a bitmap row, an unallocated blank row, a row with
-/// wide characters, any JNI error) is handed back to Java
+/// horizontal margins, a bitmap row, an unallocated blank row, any JNI
+/// error) is handed back to Java
 /// (`emitCodePoint` / `processCodePoint` / `emitAsciiRunSlow`) through
 /// `writer_delegate`, which syncs out first and invalidates the mirror for
-/// a bulk resync before the next byte. Returns the number of bytes
-/// processed; the caller syncs the mirror out (chunk end / flush, or the
-/// `nativeRunCells` wrapper) and Java finishes any remainder.
+/// a bulk resync before the next byte. A row with wide characters cannot
+/// take the vec path, so its printable cells go through per-cell
+/// `TerminalRow.setChar` calls here (see `wide_cell_action`), falling back
+/// to `emitAsciiRunSlow` when that method is unavailable or a call fails.
+/// Returns the number of bytes processed; the caller syncs the mirror out
+/// (chunk end / flush, or the `nativeRunCells` wrapper) and Java finishes
+/// any remainder.
 #[allow(clippy::too_many_arguments)]
 fn run_cells_inner<'local>(
     env: &mut JNIEnv<'local>,
@@ -3542,13 +3581,103 @@ fn run_cells_inner<'local>(
         ) {
             Fetch::Ready => {}
             Fetch::Wide => {
-                // The row takes the slow setChar path: hand the printable sub-run (up to the
-                // next control byte) to Java in one call, then carry on.
-                let mut j = i;
+                // The row already holds wide/surrogate chars, so the vec fast
+                // path cannot take it. Apply the printable sub-run cell by
+                // cell through TerminalRow.setChar from here (still inside
+                // this one writer entry): the guard conditions of the direct
+                // run (no line-drawing translation, no insert mode, no
+                // terminal-bitmap style) are exactly the ones under which
+                // emitCodePoint would store this width-1 code point at this
+                // column, and any pending wrap for the first cell was already
+                // handled above. The sequence stops after the last-column
+                // cell or at the first non-printable byte so the loop top
+                // owns wrap/CR/LF handling again. On any setChar failure the
+                // remaining sub-run delegates via emitAsciiRunSlow below.
+                let mut slow_from = i;
+                if let Some(set_char_id) = ids.row_set_char {
+                    // The buffered row must reach Java before setChar changes
+                    // it (a later sync-out of stale vecs would overwrite the
+                    // setChar cells); the cache is invalidated after the
+                    // sequence for the mirror reason (Java row changed behind
+                    // the snapshot, and setChar may have replaced its text
+                    // array).
+                    if sync_out_row(env, &mut ctx.cache) {
+                        let seq_start = i;
+                        let mut failed = false;
+                        while i < len {
+                            let cell_b = bytes[i];
+                            let action = wide_cell_action(cell_b, ctx.st.col, ctx.st.right);
+                            if action == WideCellAction::Stop {
+                                break;
+                            }
+                            let is_last = action == WideCellAction::SetCharLast;
+                            let col = ctx.st.col;
+                            let call_ok = match ctx.cache.obj.as_ref() {
+                                Some(row_obj) => unsafe {
+                                    // SAFETY: `set_char_id` is TerminalRow.setChar(int, int, long)
+                                    // of this row's class, called with the cursor column, the
+                                    // ASCII code point and the run style.
+                                    env.call_method_unchecked(
+                                        row_obj,
+                                        set_char_id,
+                                        ReturnType::Primitive(Primitive::Void),
+                                        &[
+                                            JValue::Int(col).as_jni(),
+                                            JValue::Int(cell_b as i32).as_jni(),
+                                            JValue::Long(style).as_jni(),
+                                        ],
+                                    )
+                                    .is_ok()
+                                },
+                                None => false,
+                            };
+                            if !call_ok {
+                                failed = true;
+                                break;
+                            }
+                            // Mirror the Ready path's per-cell advance (which is
+                            // emitCodePoint's for a width-1 code point): mid-row
+                            // clears the wrap flag, the last column arms it when
+                            // autowrap is on, the cursor stays mirror-only.
+                            if is_last {
+                                ctx.st.about = ctx.st.autowrap;
+                            } else {
+                                ctx.st.about = false;
+                                ctx.st.col += 1;
+                            }
+                            ctx.st.last_emitted = cell_b as i32;
+                            ctx.st.last_emitted_dirty = true;
+                            ctx.st.cursor_dirty = true;
+                            i += 1;
+                            if is_last {
+                                break;
+                            }
+                        }
+                        if failed {
+                            // Cells before `i` are stored; clear the failed
+                            // call's exception so the remaining sub-run can
+                            // delegate below (writer_delegate syncs the mirror
+                            // cursor out first, so Java resumes at `i`).
+                            clear_pending_exception(env);
+                            ctx.cache.invalidate(env);
+                            slow_from = i;
+                        } else if i > seq_start {
+                            ctx.cache.invalidate(env);
+                            continue 'outer;
+                        }
+                        // Otherwise no cell was classified (unreachable after
+                        // the loop-top checks): fall through to the delegation
+                        // below to guarantee progress.
+                    }
+                }
+                // Fallback: the printable sub-run (up to the next control
+                // byte) to Java in one call, then carry on.
+                let mut j = slow_from;
                 while j < len && is_printable(bytes[j]) {
                     j += 1;
                 }
-                let (slow_off, slow_len) = ((buf_offset + i) as i32, (j - i) as i32);
+                let (slow_off, slow_len) =
+                    ((buf_offset + slow_from) as i32, (j - slow_from) as i32);
                 let ok = writer_delegate(env, emu, ids, ctx, |env| {
                     // SAFETY: `ids.slow` is emitAsciiRunSlow(byte[], int, int) of this class, and
                     // the range is inside the array.
@@ -3795,6 +3924,33 @@ mod tests {
         assert_eq!(internal_row(1999, 1, 2000), 0);
         assert_eq!(internal_row(5, 3, 2000), 8);
         assert_eq!(internal_row(0, 23, 24), 23);
+    }
+
+    #[test]
+    fn wide_row_cells_classify_per_cell() {
+        // ASCII after a wide character on a wide row ("枝ce" in 5 columns:
+        // the wide char occupies columns 0-1, 'c' lands mid-row, 'e' is the
+        // last column): mid-row cells continue the setChar sequence, the
+        // last-column cell ends it so the outer loop handles wrap/about.
+        assert_eq!(wide_cell_action(b'c', 2, 5), WideCellAction::SetChar);
+        assert_eq!(wide_cell_action(b'e', 4, 5), WideCellAction::SetCharLast);
+        assert_eq!(wide_cell_action(b'a', 0, 5), WideCellAction::SetChar);
+        assert_eq!(wide_cell_action(b' ', 4, 5), WideCellAction::SetCharLast);
+        assert_eq!(wide_cell_action(b'~', 3, 5), WideCellAction::SetChar);
+        // A single-column row: column 0 is already the last column.
+        assert_eq!(wide_cell_action(b'a', 0, 1), WideCellAction::SetCharLast);
+        // CR/LF/VT/FF are handled by the writer loop's own arms before the
+        // fetch, so inside a wide sequence they stop it; DEL, ESC and
+        // non-ASCII bytes likewise never become setChar cells here.
+        for stop in [b'\r', b'\n', 0x0B, 0x0C, 0x7F, 0x1B, 0x80, 0x00] {
+            assert_eq!(wide_cell_action(stop, 2, 5), WideCellAction::Stop);
+        }
+        // Outside the writable column range the outer loop delegates or
+        // wraps, so the sequence stops instead of calling setChar.
+        assert_eq!(wide_cell_action(b'a', -1, 5), WideCellAction::Stop);
+        assert_eq!(wide_cell_action(b'a', 5, 5), WideCellAction::Stop);
+        assert_eq!(wide_cell_action(b'a', 6, 5), WideCellAction::Stop);
+        assert_eq!(wide_cell_action(b'a', 0, 0), WideCellAction::Stop);
     }
 
     // --- Parser-driven scanner tests (Task 2) ---
