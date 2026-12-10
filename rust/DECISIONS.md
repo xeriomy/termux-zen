@@ -474,3 +474,89 @@ Consequences: Phase 1 merges to master as-is at this tip. The kill switch
 (`-Dtermux.terminal.core=java`) remains the escape hatch for the mixed deficit in the field.
 ADR-012..018 records stand unedited.
 
+## ADR-020: Phase 2 (wide rows, scroll regions, render preparation); gate FAILED (ADR-008, fresh)
+Status: accepted (2026-12-11); supersedes nothing (ADR-019's exception is not carried over;
+ADR-001..019 and their numbers stand unedited)
+Context: Phase 2 (Tasks 6-8 on `phase2-buffer`, base `0c2c7dbf` after Phase 1 merged by the
+ADR-019 user exception) moved three remaining hot classes from per-byte Java delegation into
+Rust, judged fresh under ADR-008 in this gate session. The ADR-019 exception covers only the
+measured Phase 1 case; it does not loosen ADR-008 here.
+Decision: Record what moved, what stayed delegated, and this gate's outcome; stop before
+Task 10 (ADR-009 checkpoint, no Phase 3 started).
+Consequences:
+- What moved (Task 6): wide/unicode rows — ASCII cells on a `Fetch::Wide` row (a row already
+  containing wide/surrogate/combining chars) are now written from Rust via per-cell
+  `TerminalRow.setChar(col, codePoint, style)` JNI calls in the same single
+  `nativeAppend`/`nativeRunCells` entry, classifying per cell (mid-row / last-column /
+  stop), syncing the buffered row out first and invalidating/refetching the row cache after,
+  with the pre-existing `emitAsciiRunSlow` whole-sub-run delegation as the failure fallback.
+  Found and fixed in the Task 6 fix round: the original `setChar` JNI descriptor was wrong
+  (`(IJI)V` instead of the actual `(IIJ)V`), so the first Task 6 commit's setChar path was
+  inert fallback-only until the fix made it live; behaviour was correct throughout via the
+  fallback, and the full suite passing with the path live is the first real evidence for it.
+  The same fix round mirrors `emitCodePoint`'s autowrap footer (`about` flag) exactly at all
+  three width-1 advance sites.
+- What moved (Task 7): scroll regions — a linefeed or pending-wrap scroll inside a vertical
+  scroll region (`0 <= top < bottom <= rows`, no horizontal margins, buffer/emu dims matching,
+  `buf_rows <= total_rows`) is now applied inline in Rust, reproducing
+  `TerminalBuffer.scrollDownOneLine(top, bottom, style)`: the two fixed bands are rotated by
+  moving row references in the Java `mLines` array in Java's exact order (zero JNI work for
+  the full-screen subcase, both band lengths 0), `mScreenFirstRow` bumps mod `mTotalRows`,
+  the transcript counter increments capped at `total_rows - screen_rows`, the emulator scroll
+  counter increments, and the blank row (its source slot computed by inverting the two
+  rotations) is cleared via Java's own `TerminalRow.clear(style)`. Mirror scalars stay
+  mirror-only until the next sync-out, as in ADR-016.
+- What moved (Task 8): render preparation — new own JNI entry
+  `nativePrepareRows(TerminalEmulator, char[][], long[][], int[])` fills reusable prepared
+  text/style/used arrays on `TerminalBuffer` (`prepareDisplayRows()`), fetching screen/lines
+  once and copying each screen row (`getSpaceUsed`, `mText[0..used)`, `mStyle[0..columns)`)
+  with one region get/set per array; the Java side allocates every screen row first
+  (preserving the renderer's old allocation side effect) and reallocates prepared arrays on
+  length mismatch (resize, and combining-growth of `mText`). Java fields remain authoritative
+  (the entry reads them; there is no sync-out concept for a render snapshot).
+  `TerminalRenderer` calls `prepareDisplayRows()` once per frame and reads screen rows from
+  the snapshot. A back-reference (`TerminalBuffer.mEmulator`, set by the `TerminalEmulator`
+  constructor on both buffers) supplies the emulator argument the fixed native signature
+  requires; standalone buffers and inactive (non-active-screen) buffers use the identical
+  Java fill.
+- What stayed delegated, by name: resize (all forms, Java; covered by chunk-entry bulk sync);
+  horizontal margins (the emulator `blockCopy`/`blockSet` between-margins branch);
+  bitmap-carrying and not-yet-allocated (null) blank-source rows on a scroll (Java allocates /
+  removes scrolled-out bitmaps first); wide codepoints themselves (non-ASCII bytes never enter
+  a Rust run — the scanner delegates them to Java via pending/`processByte`, so Java still
+  writes the wide char; only later ASCII cells on that row take the Task 6 setChar path);
+  transcript rows in the renderer (negative `topRow` rows keep the exact direct-field reads:
+  allocate + `mText`/`getSpaceUsed()`/`getStyle()`); and all ADR-016/017 classes unchanged —
+  guarded OSC `1337;`/sixel-DCS strings, started-before/spanning-chunk sequences (chunk rule),
+  private-marker/non-plain/colon CSI, sequences delegating under the ADR-017 sticky bail, and
+  the writer's other delegate cases. Kill switch (`-Dtermux.terminal.core=java`) unchanged.
+- Verified: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+  (59 passed), `cargo build` and `cargo build --release` all clean; JVM suite 162/162 in Rust
+  mode and 162/162 under the kill switch (JUnit XML counts, `cleanTestDebugUnitTest` forced,
+  `--no-daemon` both modes — a long-lived daemon does not inherit a later `JAVA_TOOL_OPTIONS`).
+- Gate (EmuBench, release `.so`, release Java classes refreshed with
+  `:terminal-emulator:compileReleaseJavaWithJavac`, aarch64, interleaved alternating
+  Java/Rust, medians over 7 runs per mode per workload per scale; exact invocation in
+  HANDOFF.md): **FAILED under ADR-008**, judged fresh (ADR-019 not carried over).
+
+  | Workload (EmuBench repeats) | Java median | Rust median | Ratio Rust/Java |
+  |---|---|---|---|
+  | mixed, 300 (1,056,971 bytes) | 2.94 MB/s | 3.02 MB/s | 1.027x |
+  | plain, 300 (418,890 bytes) | 7.26 MB/s | 8.50 MB/s | 1.171x |
+  | mixed, 3000 (10,689,303 bytes) | 5.72 MB/s | 5.33 MB/s | 0.932x |
+  | plain, 3000 (4,248,890 bytes) | 9.67 MB/s | 12.10 MB/s | 1.251x |
+
+  Three of four rows pass in this session; mixed@3000 (0.932x) does not, so ADR-008's
+  both-workloads-at-both-scales requirement is not met and the gate fails. For context only
+  (not the verdict basis): the ADR-018 controller-final Phase 1 session measured mixed@300
+  0.73x (bimodal Java), plain@300 1.22x, mixed@3000 0.96x, plain@3000 1.28x; absolute medians
+  vary by session, and no claim is made here that Phase 2 caused the mixed@3000 ratio
+  difference in either direction. Rust engagement was verified (with no `.so` on the library
+  path, single sanity runs were Java-like: mixed@300 3.52, plain@300 7.83, mixed@3000 5.62,
+  plain@3000 9.72 MB/s — at 3000 essentially the Java medians and well below the Rust
+  plain@3000 median of 12.10 MB/s).
+- Checkpoint: gate FAILED recorded truthfully; the Rust path is neither disabled nor reverted
+  by this record, and no code was changed by the gate task. Per ADR-008/ADR-009, stop before
+  Task 10 and report Phase 2 to the user; no Phase 3 work has started. Disposition (merge,
+  further optimization, or revert) is the checkpoint decision.
+
