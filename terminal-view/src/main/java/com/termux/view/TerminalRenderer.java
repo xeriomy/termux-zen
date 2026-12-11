@@ -67,14 +67,6 @@ public final class TerminalRenderer {
         final int cursorRow = mEmulator.getCursorRow();
         final boolean cursorVisible = mEmulator.shouldCursorBeVisible();
         final TerminalBuffer screen = mEmulator.getScreen();
-        // Batch-prepare the screen-row snapshot once per frame; the loop
-        // below reads it in place of the per-row field reads. Rows outside
-        // the screen (negative topRow transcript rows) are not in the
-        // snapshot and keep the direct field reads.
-        screen.prepareDisplayRows();
-        final char[][] preparedTexts = screen.mPreparedRowTexts;
-        final long[][] preparedStyles = screen.mPreparedRowStyles;
-        final int[] preparedUsed = screen.mPreparedRowUsed;
         final int[] palette = mEmulator.mColors.mCurrentColors;
         final int cursorShape = mEmulator.getCursorStyle();
 
@@ -92,15 +84,9 @@ public final class TerminalRenderer {
                 selx2 = (row == selectionY2) ? selectionX2 : mEmulator.mColumns;
             }
 
-            final boolean usePrepared = row >= 0
-                    && preparedTexts != null && row < preparedTexts.length
-                    && preparedStyles != null && row < preparedStyles.length
-                    && preparedUsed != null && row < preparedUsed.length;
-            final TerminalRow lineObject = usePrepared ? null
-                    : screen.allocateFullLineIfNecessary(screen.externalToInternalRow(row));
-            final char[] line = usePrepared ? preparedTexts[row] : lineObject.mText;
-            final int charsUsedInLine = usePrepared ? preparedUsed[row] : lineObject.getSpaceUsed();
-            final long[] lineStyles = usePrepared ? preparedStyles[row] : null;
+            TerminalRow lineObject = screen.allocateFullLineIfNecessary(screen.externalToInternalRow(row));
+            final char[] line = lineObject.mText;
+            final int charsUsedInLine = lineObject.getSpaceUsed();
 
             long lastRunStyle = 0;
             boolean lastRunInsideCursor = false;
@@ -116,7 +102,7 @@ public final class TerminalRenderer {
                 final boolean charIsHighsurrogate = Character.isHighSurrogate(charAtIndex);
                 final int charsForCodePoint = charIsHighsurrogate ? 2 : 1;
                 final int codePoint = charIsHighsurrogate ? Character.toCodePoint(charAtIndex, line[currentCharIndex + 1]) : charAtIndex;
-                final long style = (lineStyles != null) ? lineStyles[column] : lineObject.getStyle(column);
+                final long style = lineObject.getStyle(column);
                 if (TextStyle.isTerminalBitmap(style)) {
                     Bitmap bitmap = mEmulator.getScreen().getSixelBitmap(style);
                     if (bitmap != null) {

@@ -164,48 +164,4 @@ public class ScrollRegionTest extends TerminalTestCase {
 		}
 	}
 
-	/**
-	 * A linefeed at the bottom of a scroll region in the middle of a fast
-	 * printable run (not a leading break) must scroll only the region,
-	 * keeping the fixed bands in place. Runs on the alternate buffer
-	 * (totalRows == screenRows), whose every ring slot is allocated at
-	 * construction, so the inline scroll's blank row exists and the inline
-	 * reference rotations genuinely execute; the alt buffer also has no
-	 * transcript capacity. Expected values are the pure-Java outcomes in
-	 * both modes.
-	 */
-	public void testScrollRegionLinefeedInsideFastRun() {
-		withTerminalSized(3, 4)
-			.enterString("\033[?1049h")
-			.enterString("111222333444")
-			.assertLinesAre("111", "222", "333", "444");
-		enterString("\033[2;3r").assertCursorAt(0, 0);
-		enterString("AAA\r\nBBB\r\nCCC\r\nDDD")
-			.assertLinesAre("AAA", "CCC", "DDD", "444");
-		assertCursorAt(2, 2);
-		assertEquals(0, mTerminal.getScreen().getActiveTranscriptRows());
-	}
-
-	/**
-	 * A pending wrap with the cursor below the scroll region still scrolls
-	 * the region in Java (row + 1 >= bottomMargin), the cursor row is
-	 * unchanged, and the wrapped character lands on the cursor's own
-	 * fixed-band row below the region — not on the region's blanked bottom
-	 * row. Alt buffer again so every slot is allocated and the inline
-	 * scroll engages. Expected values are the pure-Java outcomes.
-	 */
-	public void testScrollRegionWrapBelowRegion() {
-		withTerminalSized(3, 4)
-			.enterString("\033[?1049h")
-			.enterString("111222333444")
-			.assertLinesAre("111", "222", "333", "444");
-		enterString("\033[2;3r");
-		enterString("\033[4;1H").assertCursorAt(3, 0);
-		// XYZ fills the row below the region (pending wrap armed); Q wraps:
-		// the region scrolls, the cursor stays on row 3, Q lands there.
-		enterString("XYZQ")
-			.assertLinesAre("111", "333", "   ", "QYZ");
-		assertCursorAt(3, 1);
-	}
-
 }

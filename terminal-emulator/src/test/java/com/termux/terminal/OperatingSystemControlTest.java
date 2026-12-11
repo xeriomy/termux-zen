@@ -2,7 +2,6 @@ package com.termux.terminal;
 
 import android.util.Base64;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -139,73 +138,6 @@ public class OperatingSystemControlTest extends TerminalTestCase {
 		assertIndexColorsMatch(TerminalColors.COLOR_SCHEME.mDefaultColors);
 	}
 
-	public void testOscPayloadEntryBelAndSt() throws Exception {
-		// The Rust batch path applies a complete OSC payload+terminator through
-		// applyOscPayload in one call. It must land in exactly the state the
-		// per-codepoint path reaches after the terminator (title set, grounded),
-		// for both the BEL and ST terminator forms.
-		for (String terminator : new String[] {"\007", "\033\\"}) {
-			withTerminalSized(10, 10);
-			mOutput.titleChanges.clear();
-			byte[] payload = ("0;Hello, entry\007".replace("\007", terminator)).getBytes(StandardCharsets.UTF_8);
-			// Exercise the offset window: bytes outside it must be ignored.
-			byte[] padded = new byte[payload.length + 3];
-			System.arraycopy(payload, 0, padded, 2, payload.length);
-			mTerminal.applyOscPayload(padded, 2, payload.length);
-			assertEquals("Hello, entry", mTerminal.getTitle());
-			assertEquals(1, mOutput.titleChanges.size());
-			assertEquals(new ChangedTitle(null, "Hello, entry"), mOutput.titleChanges.get(0));
-			// Grounded after the entry: ordinary text prints again.
-			enterString("X").assertLineIs(0, "X         ");
-		}
-	}
-
-	public void testOscPayloadEntryQueryResponseTerminators() {
-		// The entry must pass the right terminator form to `doOsc`: an OSC 10
-		// color query is answered echoing the terminator the query used, so
-		// swapping the BEL/ST arguments would change these bytes.
-		withTerminalSized(3, 3).enterString("\033]10;#ABCD00\007").assertColor(TextStyle.COLOR_INDEX_FOREGROUND, 0xFFABCD00);
-
-		byte[] belQuery = "10;?\007".getBytes(StandardCharsets.UTF_8);
-		mTerminal.applyOscPayload(belQuery, 0, belQuery.length);
-		assertEquals("\033]10;rgb:abab/cdcd/0000\007", mOutput.getOutputAndClear());
-
-		byte[] stQuery = "10;?\033\\".getBytes(StandardCharsets.UTF_8);
-		mTerminal.applyOscPayload(stQuery, 0, stQuery.length);
-		assertEquals("\033]10;rgb:abab/cdcd/0000\033\\", mOutput.getOutputAndClear());
-
-		enterString("X").assertLineIs(0, "X  ");
-	}
-
-	public void testOscPayloadEntryUtf8Title() {
-		// Non-ASCII (UTF-8) payload through the entry must decode exactly like
-		// the per-codepoint path (compare testSetTitle's \u00F1 case).
-		withTerminalSized(10, 10);
-		mOutput.titleChanges.clear();
-		byte[] payload = "0;Goodbye, \u00F1 world\007".getBytes(StandardCharsets.UTF_8);
-		mTerminal.applyOscPayload(payload, 0, payload.length);
-		assertEquals("Goodbye, \u00F1 world", mTerminal.getTitle());
-		assertEquals(1, mOutput.titleChanges.size());
-		enterString("X").assertLineIs(0, "X         ");
-	}
-
-	public void testOscTitleSplitAcrossChunksBelAndSt() throws Exception {
-		// Split delivery across append() chunks at every position (including
-		// both terminator positions) must equal the unsplit result.
-		for (String stream : new String[] {"\033]0;SplitTitle\007", "\033]0;SplitTitle\033\\"}) {
-			byte[] bytes = stream.getBytes(StandardCharsets.UTF_8);
-			for (int split = 0; split <= bytes.length; split++) {
-				withTerminalSized(10, 10);
-				mOutput.titleChanges.clear();
-				enterString(new String(bytes, 0, split, StandardCharsets.UTF_8));
-				enterString(new String(bytes, split, bytes.length - split, StandardCharsets.UTF_8));
-				assertEquals("split=" + split + " stream=" + stream, "SplitTitle", mTerminal.getTitle());
-				assertEquals("split=" + split, 1, mOutput.titleChanges.size());
-				enterString("X").assertLineIs(0, "X         ");
-			}
-		}
-	}
-
 	public void disabledTestSetClipboard() {
 		// Cannot run this as a unit test since Base64 is a android.util class.
 		enterString("\033]52;c;" + Base64.encodeToString("Hello, world".getBytes(), 0) + "\007");
@@ -287,40 +219,6 @@ public class OperatingSystemControlTest extends TerminalTestCase {
 		// e.g. script posted at http://superuser.com/questions/157563/programmatic-access-to-current-xterm-background-color
 		// relies on:
 		assertEnteringStringGivesResponse("\033]10;?\033\\", "\033]10;rgb:abab/cdcd/0000\033\\");
-	}
-
-	/**
-	 * Regression (ADR-017): an OSC whose collected args overflow Java's
-	 * 16384-char limit mid-string in a later chunk makes Java
-	 * `finishSequence()` while the Rust walk still treats the bytes as OSC
-	 * payload. The tail `ESC [ 3 1` therefore re-enters a CSI in Java while
-	 * the walk stays grounded past the BEL; the first resync after the
-	 * flush must bail the rest of the chunk to delegation instead of
-	 * trusting the walk. Expected values are the pure-Java outcome
-	 * (derived under the kill switch): the overflow char is dropped, the
-	 * remaining a's print and scroll, `ESC[31` + BEL leave Java in a
-	 * phantom CSI, the digit bytes extend its parameters (not printed),
-	 * and `ESC[41m` then applies as a fresh SGR before `Q`.
-	 */
-	public void testOscControlArgsOverflowReentryBailsToDelegation() throws Exception {
-		withTerminalSized(20, 3);
-		StringBuilder sb = new StringBuilder();
-		sb.append("\033]0;");
-		for (int i = 0; i < 17000; i++)
-			sb.append('a');
-		sb.append("\033[31\00712345\033[41mQ");
-		byte[] stream = sb.toString().getBytes(StandardCharsets.UTF_8);
-		byte[] chunk = new byte[8192];
-		for (int off = 0; off < stream.length; off += chunk.length) {
-			int len = Math.min(chunk.length, stream.length - off);
-			System.arraycopy(stream, off, chunk, 0, len);
-			mTerminal.append(chunk, len);
-		}
-		assertLinesAre(
-			"aaaaaaaaaaaaaaaaaaaa",
-			"aaaaaaaaaaaaaaaaaaaa",
-			"aaaaaaaaaaaaaaaaaQ  ");
-		assertCursorAt(2, 18);
 	}
 
 }

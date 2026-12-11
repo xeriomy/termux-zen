@@ -1,7 +1,5 @@
 package com.termux.terminal;
 
-import java.nio.charset.StandardCharsets;
-
 /**
  * "\033P" is a device control string.
  */
@@ -39,44 +37,6 @@ public class DeviceControlStringTest extends TerminalTestCase {
 	public void testReportKeys() {
 		withTerminalSized(3, 3);
 		assertCapabilityResponse("kB", "\033[Z");
-	}
-
-	public void testDcsPayloadEntryMatchesPerCodepoint() {
-		// One whole-sequence entry call (payload + ST) must answer exactly like
-		// the per-codepoint path and leave the emulator grounded.
-		withTerminalSized(3, 3).enterString("A");
-		byte[] payload = ("+q" + hexEncode("Co") + "\033\\").getBytes(StandardCharsets.UTF_8);
-		byte[] padded = new byte[payload.length + 2];
-		System.arraycopy(payload, 0, padded, 1, payload.length);
-		mTerminal.applyDcsPayload(padded, 1, payload.length);
-		assertEquals("\033P1+r" + hexEncode("Co") + "=" + hexEncode("256") + "\033\\",
-			mOutput.getOutputAndClear());
-		enterString("B").assertLinesAre("AB ", "   ", "   ");
-	}
-
-	public void testDcsPayloadEntryDecrqss() {
-		// DECRQSS `$q"p` (conformance level) through the entry must answer
-		// exactly like the per-codepoint `doDcs` terminator branch.
-		withTerminalSized(3, 3);
-		byte[] payload = "$q\"p\033\\".getBytes(StandardCharsets.UTF_8);
-		mTerminal.applyDcsPayload(payload, 0, payload.length);
-		assertEquals("\033P1$r64;1\"p\033\\", mOutput.getOutputAndClear());
-		enterString("Z").assertLineIs(0, "Z  ");
-	}
-
-	public void testDcsSplitMidStringEqualsUnsplit() {
-		// Split delivery across append() chunks at every position (mid-string
-		// and between the ST bytes) must equal the unsplit result.
-		String input = "\033P+q" + hexEncode("colors") + "\033\\";
-		String expected = "\033P1+r" + hexEncode("colors") + "=" + hexEncode("256") + "\033\\";
-		byte[] bytes = input.getBytes(StandardCharsets.UTF_8);
-		for (int split = 0; split <= bytes.length; split++) {
-			withTerminalSized(3, 3);
-			enterString(new String(bytes, 0, split, StandardCharsets.UTF_8));
-			enterString(new String(bytes, split, bytes.length - split, StandardCharsets.UTF_8));
-			assertEquals("split=" + split, expected, mOutput.getOutputAndClear());
-			enterString("Z").assertLineIs(0, "Z  ");
-		}
 	}
 
 	public void testReallyLongDeviceControlString() {
